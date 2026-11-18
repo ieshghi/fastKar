@@ -375,7 +375,7 @@ kinf_check = function(python = NULL, backend = c('local', 'slurm'), device = c('
 #'   previous infer_karyotype() result or kinf_job (its top-k karyotypes if it has them, else its best), a path to
 #'   a best_b.npy / gwalks.json / topk.json, or a gWalk on gg. Chains take these wirings in order (round robin).
 #' @param init_random with init: leave this many chains on random starts (a control).
-#' @param conserve conserved trans term (as forward_simulate(conserve =)); default getOption('fastKar.conserve', FALSE).
+#' @param conserve conserved trans term (as forward_simulate(conserve =)); default getOption('fastKar.conserve', TRUE).
 #' @param mask pixels with a bin at least half in the reference mask are not scored nor counted in rescale totals (kept_bins());
 #'   NULL = the shipped mask of the graph's build (hg19 / hg38 from the chr1 seqlength), a GRanges / .rds path, or FALSE (score every bin)
 #' @param diag score the diagonal (self-)pixels too (compmaps(if.diag = TRUE)) and include them in rescale totals; default
@@ -390,7 +390,7 @@ infer_karyotype = function(gg, hic, depth = NULL, pix.size = 1e6, target_region 
                            tmax = 1000, seed = 0, device = c('auto', 'gpu', 'cpu'), gpu = NULL, cores = NULL,
                            backend = c('local', 'slurm'), slurm = list(), wait = TRUE, workdir = NULL,
                            truth = NULL, topk = 1, rescale = FALSE, history_every = 0, init = NULL,
-                           init_random = 0, conserve = getOption('fastKar.conserve', FALSE), diag = FALSE, mask = NULL, python = NULL,
+                           init_random = 0, conserve = getOption('fastKar.conserve', TRUE), diag = FALSE, mask = NULL, python = NULL,
                            verbose = TRUE){
   method = match.arg(method); device = match.arg(device); backend = match.arg(backend)
   if (purity != 1) stop('purity != 1 is not supported by the Python model yet')

@@ -14,9 +14,9 @@
 #' @param if.interchr boolean, sets whether to simulate interchromosomal contacts (default is TRUE). If if.sum = FALSE, then this is set to FALSE. 
 #' @param gm.out boolean, chooses whether to return a gMatrix or a data.table (defaults to TRUE, returning a gMatrtix)
 #' @param prepped optional result of prep_for_sim() for this graph, target_region and pix.size, reused instead of tiling again (target_region, pix.size and if.comps are then not used for tiling)
-#' @param conserve use the contact-conserving trans term (R/conserve.R): every copy-bp has the same total contacts, so copies that lose cis (circles, short walks, walk ends) get more trans. Default getOption('fastKar.conserve', FALSE)
+#' @param conserve use the contact-conserving trans term (R/conserve.R): every copy-bp has the same total contacts, so copies that lose cis (circles, short walks, walk ends) get more trans. Default getOption('fastKar.conserve', TRUE)
 #' @return either a gMatrix (gm.out = if.sum = T), a list of gMatrices (gm.out = T, if.sum = F), a data.table (gm.out = F, if.sum = T), or a list of data.tables (gm.out = if.sum = F)
-forward_simulate <- function(walks,target_region = NULL,pix.size=1e5,if.comps=FALSE,mc.cores=1,if.sum=TRUE,depth=1,purity=1,model=0,if.interchr=T,gm.out=T,prepped=NULL,conserve=getOption('fastKar.conserve',FALSE)){
+forward_simulate <- function(walks,target_region = NULL,pix.size=1e5,if.comps=FALSE,mc.cores=1,if.sum=TRUE,depth=1,purity=1,model=0,if.interchr=T,gm.out=T,prepped=NULL,conserve=getOption('fastKar.conserve',TRUE)){
     if (!is.numeric(purity) || length(purity) != 1 || is.na(purity) || purity < 0 || purity > 1){
         stop('purity must be a single numeric value between 0 and 1')
     }
@@ -156,9 +156,9 @@ double_samelocus_pixels <- function(dat, tiled.target){
 #' @param model sets whether to simulate Hi-C (model = 0) or long-read data (model = length of reads in bp)
 #' @param if.interchr boolean, sets whether to simulate interchromosomal contacts (default is TRUE). If if.sum = FALSE, then this is set to FALSE. 
 #' @param gm.out boolean, chooses whether to return a gMatrix or a data.table (defaults to TRUE, returning a gMatrtix)
-#' @param conserve contact-conserving trans term (trans_weights() replaces the tile CN in the trans term); default getOption('fastKar.conserve', FALSE)
+#' @param conserve contact-conserving trans term (trans_weights() replaces the tile CN in the trans term); default getOption('fastKar.conserve', TRUE)
 #' @return either a gMatrix (gm.out = if.sum = T), a list of gMatrices (gm.out = T, if.sum = F), a data.table (gm.out = F, if.sum = T), or a list of data.tables (gm.out = if.sum = F)
-simulate_walks <- function(walks,tiled.target,widthdt,if.comps=F,mc.cores=1,if.sum=T,depth=1,model=0,if.interchr=T,gm.out=T,conserve=getOption('fastKar.conserve',FALSE)){
+simulate_walks <- function(walks,tiled.target,widthdt,if.comps=F,mc.cores=1,if.sum=T,depth=1,model=0,if.interchr=T,gm.out=T,conserve=getOption('fastKar.conserve',TRUE)){
     # walks is either a gWalk object or a list with elements: snode.id, circular
     # tiled.target is a gr2dt with metadata columns of tile.id, node.id, and cn
     # mc.cores is accepted for compatibility; the C++ kernel is single-threaded and results do not depend on it.
@@ -415,10 +415,10 @@ symmetrize <- function(input.mat){
 #' @param model 0 (Hi-C); long-read models (model > 0) are not supported here, so forward_simulate() with purity < 1 needs model = 0
 #' @param if.interchr boolean, whether to add the same interchromosomal/background term as simulate_walks()
 #' @param gm.out boolean, chooses whether to return a gMatrix or a list with gr/dat data.tables
-#' @param conserve contact-conserving trans term (reference_trans_weights() in place of CN 2); default getOption('fastKar.conserve', FALSE)
+#' @param conserve contact-conserving trans term (reference_trans_weights() in place of CN 2); default getOption('fastKar.conserve', TRUE)
 #' @param seqlengths optional chromosome lengths for the reference positions under conserve (else hg38 calibration lengths)
 #' @return either a gMatrix or a list with tiled target and contact data.table
-simulate_diploid_map = function(tiled.target,if.comps=FALSE,depth=1,model=0,if.interchr=TRUE,gm.out=TRUE,conserve=getOption('fastKar.conserve',FALSE),seqlengths=NULL){
+simulate_diploid_map = function(tiled.target,if.comps=FALSE,depth=1,model=0,if.interchr=TRUE,gm.out=TRUE,conserve=getOption('fastKar.conserve',TRUE),seqlengths=NULL){
     if (missing(tiled.target) || is.null(tiled.target)){
         stop('tiled.target must be supplied for direct diploid simulation')
     }

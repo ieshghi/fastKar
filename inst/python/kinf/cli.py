@@ -54,9 +54,9 @@ def parse():
                          'the problem folder then needs no Hi-C files; not with --rescale/--truth')
     ap.add_argument('--diag', type=int, default=0, choices=[0, 1],
                     help='1: also score the diagonal (self-)pixels and include them in --rescale totals (default 0 since 2026-11-18)')
-    ap.add_argument('--conserve', type=int, default=0, choices=[0, 1],
+    ap.add_argument('--conserve', type=int, default=1, choices=[0, 1],
                     help='1: conserved trans term (as fastKar forward_simulate(conserve = TRUE); needs conserve.csv in the '
-                         'problem folder, written by prep_data_for_py() since 2026-11-14) [0]')
+                         'problem folder, written by prep_data_for_py() since 2026-11-14) [1 since 2026-11-18]')
     ap.add_argument('--truth', action='store_true',
                     help='also score PROBLEM/truth_gwalks.json (simulations): NLL gap and exact recovery')
     return ap.parse_args()

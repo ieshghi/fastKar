@@ -17,7 +17,7 @@ forward_simulate(
   if.interchr = T,
   gm.out = T,
   prepped = NULL,
-  conserve = getOption("fastKar.conserve", FALSE)
+  conserve = getOption("fastKar.conserve", TRUE)
 )
 }
 \arguments{
@@ -45,7 +45,7 @@ forward_simulate(
 
 \item{prepped}{optional result of prep_for_sim() for this graph, target_region and pix.size, reused instead of tiling again (target_region, pix.size and if.comps are then not used for tiling)}
 
-\item{conserve}{use the contact-conserving trans term (R/conserve.R): every copy-bp has the same total contacts, so copies that lose cis (circles, short walks, walk ends) get more trans. Default getOption('fastKar.conserve', FALSE)}
+\item{conserve}{use the contact-conserving trans term (R/conserve.R): every copy-bp has the same total contacts, so copies that lose cis (circles, short walks, walk ends) get more trans. Default getOption('fastKar.conserve', TRUE)}
 }
 \value{
 either a gMatrix (gm.out = if.sum = T), a list of gMatrices (gm.out = T, if.sum = F), a data.table (gm.out = F, if.sum = T), or a list of data.tables (gm.out = if.sum = F)

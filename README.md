@@ -198,7 +198,7 @@ chain's NLL every n proposals (`fit$history`) for convergence plots.
 simulations) the summary also reports the NLL gap to the truth and whether it was recovered exactly.
 `rescale = TRUE` corrects the depth like `bestfit_search(rescale = TRUE)`, using random wirings as candidates.
 `conserve = TRUE` scores with the balanced (contact-conserving) trans term, as `forward_simulate(conserve = TRUE)`;
-the default follows `getOption('fastKar.conserve', FALSE)`.
+the default follows `getOption('fastKar.conserve', TRUE)`.
 
 ### On a Slurm cluster
 

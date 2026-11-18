@@ -15,7 +15,7 @@ simulate_walks(
   model = 0,
   if.interchr = T,
   gm.out = T,
-  conserve = getOption("fastKar.conserve", FALSE)
+  conserve = getOption("fastKar.conserve", TRUE)
 )
 }
 \arguments{
@@ -39,7 +39,7 @@ simulate_walks(
 
 \item{gm.out}{boolean, chooses whether to return a gMatrix or a data.table (defaults to TRUE, returning a gMatrtix)}
 
-\item{conserve}{contact-conserving trans term (trans_weights() replaces the tile CN in the trans term); default getOption('fastKar.conserve', FALSE)}
+\item{conserve}{contact-conserving trans term (trans_weights() replaces the tile CN in the trans term); default getOption('fastKar.conserve', TRUE)}
 }
 \value{
 either a gMatrix (gm.out = if.sum = T), a list of gMatrices (gm.out = T, if.sum = F), a data.table (gm.out = F, if.sum = T), or a list of data.tables (gm.out = if.sum = F)

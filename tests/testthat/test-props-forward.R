@@ -58,7 +58,9 @@ test_that('per-walk maps plus the interchromosomal term sum to the if.sum = TRUE
         per = fs(fx$gw[[1]], target_region = fx$ft, pix.size = pix, depth = depth, if.sum = FALSE, gm.out = FALSE)
         tt = total$gr
         tm = make_template_dat(tt)
-        inter = data.table(i = tm$i, j = tm$j, value = depth / 2 * tm$widthprod * fastKar::interchrom_density * tt$cn[tm$i] * tt$cn[tm$j])
+        pp = opt('prep_for_sim')(fx$gw[[1]], fx$ft, pix)
+        B = opt('trans_weights')(fx$gw[[1]], pp$tiled.target, pp$widthdt)$B # conserved trans weights (default conserve = TRUE)
+        inter = data.table(i = tm$i, j = tm$j, value = depth / 2 * tm$widthprod * fastKar::interchrom_density * B[tm$i] * B[tm$j])
         inter = double_samelocus_pixels(inter, tt)$value # toy_circ has overlapping nodes
         s =Reduce(`+`, lapply(per, function(d) d[order(id)]$value))
         expect_equal(s + inter, vals(total), tolerance = 1e-12, info = nm)
@@ -109,7 +111,7 @@ test_that('purity mixing is linear', {
         for (p in c(0.25, 0.6)) expect_equal(m(p), p * m1 + (1 - p) * m0, tolerance = 1e-12, info = paste(nm, p))
         ## purity 0 is the diploid reference on the same tiling
         tt = opt('prep_for_sim')(fx$gw[[1]], fx$ft, pix)$tiled.target
-        dip = opt('simulate_diploid_map')(tt, depth = 5, gm.out = FALSE)$dat
+        dip = opt('simulate_diploid_map')(tt, depth = 5, gm.out = FALSE, seqlengths = GenomeInfoDb::seqlengths(fx$gw[[1]]$graph$gr))$dat
         expect_equal(m0, dip[order(id)]$value, tolerance = 1e-12, info = nm)
     }
 })

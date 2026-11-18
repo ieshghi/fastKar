@@ -32,7 +32,7 @@ infer_karyotype(
   history_every = 0,
   init = NULL,
   init_random = 0,
-  conserve = getOption("fastKar.conserve", FALSE),
+  conserve = getOption("fastKar.conserve", TRUE),
   diag = FALSE,
   mask = NULL,
   python = NULL,
@@ -103,7 +103,7 @@ a best_b.npy / gwalks.json / topk.json, or a gWalk on gg. Chains take these wiri
 
 \item{init_random}{with init: leave this many chains on random starts (a control).}
 
-\item{conserve}{conserved trans term (as forward_simulate(conserve =)); default getOption('fastKar.conserve', FALSE).}
+\item{conserve}{conserved trans term (as forward_simulate(conserve =)); default getOption('fastKar.conserve', TRUE).}
 
 \item{diag}{score the diagonal (self-)pixels too (compmaps(if.diag = TRUE)) and include them in rescale totals; default
 FALSE (2026-11-18: self-pixels are library dependent and not used for depth either).}

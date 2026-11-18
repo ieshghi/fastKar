@@ -10,7 +10,7 @@
 # K is fixed (diploid calibration on hg38 chr1-22 + X): K = D 2G + mean reference cis, so a diploid reference genome has
 # bp-weighted mean b = 1 (its trans equals the current model's) and S_ref = 2G. A fixed K makes the genome-wide total
 # contacts linear in copy number, as estimate.depthratio() assumes (depth per kept copy-bp).
-# On with options(fastKar.conserve = TRUE) (or conserve = TRUE in forward_simulate(), simulate_walks(), simulate_diploid_map()).
+# On by default (2026-11-18); off with options(fastKar.conserve = FALSE) (or conserve = FALSE in forward_simulate(), simulate_walks(), simulate_diploid_map()).
 # Derivation and checks: ~/contexts/fastKar/docs/conservation_model_handoff.md.
 
 #' hg38 lengths of chr1-22 and X (from the GM12878 .hic the kernel was trained on): calibration genome of K

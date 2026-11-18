@@ -11,7 +11,7 @@ simulate_diploid_map(
   model = 0,
   if.interchr = TRUE,
   gm.out = TRUE,
-  conserve = getOption("fastKar.conserve", FALSE),
+  conserve = getOption("fastKar.conserve", TRUE),
   seqlengths = NULL
 )
 }
@@ -28,7 +28,7 @@ simulate_diploid_map(
 
 \item{gm.out}{boolean, chooses whether to return a gMatrix or a list with gr/dat data.tables}
 
-\item{conserve}{contact-conserving trans term (reference_trans_weights() in place of CN 2); default getOption('fastKar.conserve', FALSE)}
+\item{conserve}{contact-conserving trans term (reference_trans_weights() in place of CN 2); default getOption('fastKar.conserve', TRUE)}
 
 \item{seqlengths}{optional chromosome lengths for the reference positions under conserve (else hg38 calibration lengths)}
 }
