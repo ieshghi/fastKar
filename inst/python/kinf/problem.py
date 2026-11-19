@@ -643,7 +643,7 @@ def nll(g, hic, b, theta=2.0, weighted=True, conserve=False, diag=False):
     """full NLL of the wiring b on the data bins"""
     return nll_of_bins(hic, to_bins(hic, expected_map(hic, kar(g, b), conserve=conserve)), theta, weighted, diag)
 
-def rescale_depth(g, hic, n, seed, batch=64, conserve=False, diag=False):
+def rescale_depth(g, hic, n, seed, batch=8, conserve=False, diag=False):  # was 64: a batch of 64 whole-genome 1 Mb maps (HG008) needed ~92 GB in calibrate.py
     """multiply hic.depth (in place) by sum(observed) / median(sum(expected)) over n uniformly random wirings, both over the
     scored pixels of the data-bin map (score_pixels: kept bins, diagonal only if diag); returns the ratio. The expected map is linear in depth."""
     P = score_pixels(hic, diag); Pj = jnp.asarray(P)
