@@ -54,3 +54,186 @@ def schedule(ts, vs):
 def target(k, sched):
     """energy(values, t) = |values[k] - sched(t)|"""
     return lambda values, t: jnp.abs(values[k] - sched(t))
+
+
+#### ecDNA caller statistic (fastKar_ecdna / scripts/ecdna_calling.R violin metric) on the expected map of a wiring
+
+def load_ecdna_roles(path):
+    """per-bin roles of the ecDNA statistic (one row per data bin, in bins.csv order): chr (0-based chromosome index), A (amplicon tile),
+    G (genome tile), EA, EG (expected amplicon / genome trans contacts from graph CN.bp, as fastKar_ecdna). Written by R."""
+    import pandas as pd
+    ro = pd.read_csv(path)
+    return dict(chr=ro['chr'].values, A=ro['A'].values.astype(bool), G=ro['G'].values.astype(bool), EA=ro['EA'].values.astype(float),
+                EG=ro['EG'].values.astype(float))
+
+def _ecdna_parts(roles):
+    """tiles of the statistic (genome tiles with EA > 0) and the trans masks amplicon bins x tiles, genome bins x tiles"""
+    chr_, A, G, EA, EG = roles['chr'], roles['A'], roles['G'], roles['EA'], roles['EG']
+    T = (G & (EA > 0)).nonzero()[0]
+    tr = chr_[:, None] != chr_[None, :]
+    return T, (A[:, None] & tr)[:, T].astype(float), (G[:, None] & tr)[:, T].astype(float), EA[T], EG[T]
+
+def _ecdna_r(M, T, MA, MG, EA, EG, xp):
+    """per-tile r_g = log2[(OA / EA) / (OG / EG)] of the full symmetric bin map M; OA / OG = trans contacts with amplicon / genome bins"""
+    OA = (M[:, T] * MA).sum(0); OG = (M[:, T] * MG).sum(0)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        return xp.log2((OA / EA) / (OG / EG)), OG
+
+def ecdna_score_observed(hic, roles):
+    """the ecDNA score (median tile r_g) of the observed map hic.x_obs; tiles with OG = 0 dropped, OA = 0 tiles count as -Inf (as fastKar_ecdna)"""
+    T, MA, MG, EA, EG = _ecdna_parts(roles)
+    X = hic.x_obs + hic.x_obs.T - np.diag(np.diag(hic.x_obs))
+    r, OG = _ecdna_r(X, T, MA, MG, EA, EG, np)
+    return float(np.median(r[OG > 0]))
+
+def ecdna_score(g, hic, roles, conserve=True):
+    """the ecDNA score (median tile r_g) of the noise-free expected bin map (cis + trans; conserve: balanced trans term) as an
+    incremental Term. Reuses nll_term's incremental bin map (its aux[0], the cis map when conserve) and adds the trans map each move."""
+    import problem as pr
+    T, MA, MG, EA, EG = _ecdna_parts(roles)
+    T, MA, MG, EA, EG = jnp.asarray(T), jnp.asarray(MA), jnp.asarray(MG), jnp.asarray(EA), jnp.asarray(EG)
+    base = pr.nll_term(g, hic, conserve=conserve); hd = 0.5 * hic.depth
+    def score(mu, kar):
+        M = mu + hd * pr.trans_bins(hic, *pr.conserve_trans(hic, kar)) if conserve else mu
+        return jnp.median(_ecdna_r(M, T, MA, MG, EA, EG, jnp)[0])
+    def init(kar):
+        aux = base.init(kar); return aux[0], aux[1], score(aux[0], kar)
+    def update(aux, ko, kn, i, j):
+        a2 = base.update((aux[0], aux[1]), ko, kn, i, j); return a2[0], a2[1], score(a2[0], kn)
+    return pr.Term(init, lambda aux: aux[2], update)
+
+def amp_circular_fraction(g, amp_nodes):
+    """copy-weighted amplicon bp on circular walks / amplicon bp on all walks (a node visit counts the node width)"""
+    N = 2 * g.nu
+    isamp = np.isin(g.node_of_uid, np.asarray(amp_nodes)); assert isamp.any(), 'no amplicon node in the graph'
+    wa = np.zeros(N); wa[0::2] = np.where(isamp, g.width_uid, 0.0); wa = jnp.asarray(wa)
+    def f(kar):
+        a = walk_sum(kar, wa); cy = jnp.zeros(N).at[kar.wid].max(kar.iscyc.astype(float))
+        return jnp.sum(a * cy) / a.sum()
+    return f
+
+def ecdna_score_noisy(g, hic, roles, theta=2.0, conserve=True, seed=0):
+    """the ecDNA score of ONE noisy Hi-C sample of the state's expected map, as a pseudo-marginal Term (keyed): each proposal draws a
+    fresh sample, the accepted state's draw is kept (also across block boundaries, via reinit), so Metropolis on a kernel of
+    |S - S_obs| targets the ABC posterior. Cheap sampler (user, 2026-11-18): per tile, O^A = the amplicon trans pixels summed and O^G
+    = the genome trans pixels summed, each drawn from an NB moment-matched to the sum of independent NB(theta, mu) pixels
+    (mean sum mu, size theta (sum mu)^2 / sum mu^2; exact for a single pixel); ignores the correlation between tiles from shared pixels.
+    aux = (cis bin map, NLL, score draw)."""
+    import problem as pr
+    T, MA, MG, EA, EG = _ecdna_parts(roles)
+    T, MA, MG, EA, EG = jnp.asarray(T), jnp.asarray(MA), jnp.asarray(MG), jnp.asarray(EA), jnp.asarray(EG)
+    base = pr.nll_term(g, hic, conserve=conserve); hd = 0.5 * hic.depth
+    def nbsum(key, M, W):  # NB draw moment-matched to sum over rows (weights W in {0, 1}) of independent NB(theta, M) pixels, per tile
+        mu = (M * W).sum(0); s2 = (M ** 2 * W).sum(0)
+        size = jnp.where(s2 > 0, theta * mu ** 2 / jnp.where(s2 > 0, s2, 1.0), 1.0)
+        k1, k2 = jax.random.split(key)
+        return jax.random.poisson(k2, jax.random.gamma(k1, size) * mu / size).astype(float)
+    def draw(mu_cis, kar, key):
+        M = (mu_cis + hd * pr.trans_bins(hic, *pr.conserve_trans(hic, kar)) if conserve else mu_cis)[:, T]
+        ka, kg = jax.random.split(key)
+        OA = nbsum(ka, M, MA); OG = nbsum(kg, M, MG)
+        r = jnp.log2((OA / EA) / (OG / EG))
+        return jnp.nanmedian(jnp.where(OG > 0, r, jnp.nan))
+    def init(kar):
+        aux = base.init(kar)
+        return aux[0], aux[1], draw(aux[0], kar, jax.random.fold_in(jax.random.PRNGKey(seed), jnp.sum(kar.b)))
+    def update(aux, ko, kn, i, j, key):
+        a2 = base.update((aux[0], aux[1]), ko, kn, i, j); return a2[0], a2[1], draw(a2[0], kn, key)
+    def reinit(aux, kar):  # recompute the map from scratch (drift control) but keep the stored draw
+        a = base.init(kar); return a[0], a[1], aux[2]
+    return pr.Term(init, lambda aux: aux[2], update, keyed=True, reinit=reinit)
+
+def ecdna_score_expected(g, hic, roles, theta=2.0, conserve=True, n=64, seed=0):
+    """the expected ecDNA score under Hi-C noise, E[S_noisy] (user, 2026-11-19), as a deterministic incremental Term: the mean over n
+    draws of the cheap sampler of ecdna_score_noisy (per tile, O^A and O^G each from an NB moment-matched to the sum of independent
+    NB(theta, mu) pixels). The n random keys are fixed (common random numbers), so the value is a fixed function of the wiring
+    (no pseudo-marginal stickiness); Monte Carlo sd ~ sd(S_noisy) / sqrt(n). aux = (cis bin map, NLL, score)."""
+    import problem as pr
+    T, MA, MG, EA, EG = _ecdna_parts(roles)
+    T, MA, MG, EA, EG = jnp.asarray(T), jnp.asarray(MA), jnp.asarray(MG), jnp.asarray(EA), jnp.asarray(EG)
+    base = pr.nll_term(g, hic, conserve=conserve); hd = 0.5 * hic.depth
+    keys = jax.random.split(jax.random.PRNGKey(seed), n)
+    def nbsum(key, mu, s2):
+        size = jnp.where(s2 > 0, theta * mu ** 2 / jnp.where(s2 > 0, s2, 1.0), 1.0)
+        k1, k2 = jax.random.split(key)
+        return jax.random.poisson(k2, jax.random.gamma(k1, size) * mu / size).astype(float)
+    def score(mu_cis, kar):
+        M = (mu_cis + hd * pr.trans_bins(hic, *pr.conserve_trans(hic, kar)) if conserve else mu_cis)[:, T]
+        muA, s2A = (M * MA).sum(0), (M ** 2 * MA).sum(0); muG, s2G = (M * MG).sum(0), (M ** 2 * MG).sum(0)
+        def one(key):
+            ka, kg = jax.random.split(key); OA = nbsum(ka, muA, s2A); OG = nbsum(kg, muG, s2G)
+            return jnp.nanmedian(jnp.where(OG > 0, jnp.log2((OA / EA) / (OG / EG)), jnp.nan))
+        return jnp.mean(jax.vmap(one)(keys))
+    def init(kar):
+        aux = base.init(kar); return aux[0], aux[1], score(aux[0], kar)
+    def update(aux, ko, kn, i, j):
+        a2 = base.update((aux[0], aux[1]), ko, kn, i, j); return a2[0], a2[1], score(a2[0], kn)
+    return pr.Term(init, lambda aux: aux[2], update)
+
+
+
+#### amplicon x background trans NLL (user, 2026-11-24)
+
+def load_trans_roles(path):
+    """per-bin roles (one row per data bin, bins.csv order): chr (chromosome index), A (amplicon bin), B (background bin). Written by R amp_trans_roles()."""
+    import pandas as pd
+    ro = pd.read_csv(path); b = lambda k: (ro[k].astype(str).str.upper() == 'TRUE').values
+    return dict(chr=ro['chr'].values, A=b('A'), B=b('B'))
+
+def amp_trans_nll(g, hic, roles, theta=2.0, caps=(256, 1024, 4096), chunk=256):
+    """NB NLL (kinf's: theta, pixel weight widthprod / median width^2, rounded counts) of the pixels amplicon bin x background bin on
+    different reference chromosomes, as an incremental Term. Expected = depth / 2 [cis along the walks + conserved trans num_A num_B / Q],
+    the same as expected_map(conserve=True), computed only on A x B: aux = (cis A x B bin map without depth / 2, NLL). A move changes cis only
+    for copies on the walks through the two swapped rows (A and B copies on them gathered into fixed-capacity buffers, capacity by
+    lax.switch; rows in chunks to bound memory); the trans part is rebuilt every move. Bins with bin_keep False are dropped."""
+    import problem as pr
+    K = pr.get_constants(); hd = 0.5 * hic.depth
+    keep = np.asarray(hic.bin_keep, bool)
+    Ab = np.nonzero(roles['A'] & keep)[0]; Bb = np.nonzero(roles['B'] & keep)[0]
+    assert len(Ab) and len(Bb) and not np.intersect1d(Ab, Bb).size
+    P = roles['chr'][Ab][:, None] != roles['chr'][Bb][None, :]
+    w = hic.bin_w; wp = w[Ab][:, None] * w[Bb][None, :] / np.median(w) ** 2
+    X = (hic.x_obs + np.triu(hic.x_obs, 1).T)[np.ix_(Ab, Bb)]
+    W = jnp.asarray(np.where(P, wp, 0.0)); Xj = jnp.asarray(X)
+    bin_tc = hic.bin_of_tile[hic.tc_tile]
+    pos = lambda bb: np.where(np.isin(np.arange(hic.nbin), bb), np.searchsorted(bb, np.arange(hic.nbin)), -1)
+    pA, pB = pos(Ab), pos(Bb)
+    cA, cB = np.nonzero(pA[bin_tc] >= 0)[0], np.nonzero(pB[bin_tc] >= 0)[0]  # tile copies in A / B bins
+    nA, nB, kA, kB = len(cA), len(cB), len(Ab), len(Bb)
+    rA, rB = jnp.asarray(pA[bin_tc][cA]), jnp.asarray(pB[bin_tc][cB])
+    cAj, cBj = jnp.asarray(cA), jnp.asarray(cB); uA, uB = jnp.asarray(2 * hic.tc_uid[cA]), jnp.asarray(2 * hic.tc_uid[cB]); tcw = jnp.asarray(hic.tc_w)
+    bot = jnp.asarray(hic.bin_of_tile); Aj, Bj = jnp.asarray(Ab), jnp.asarray(Bb); var_a = jnp.asarray(g.var_a)
+    def rect(kars, sA, vA, sB, vB):  # sum over (kar, sign) of sign x cis contacts of copies cA[sA] x cB[sB], in bins (kA, kB)
+        n = len(sA); m = -(-n // chunk); pad = m * chunk - n
+        sA, vA = jnp.pad(sA, (0, pad)).reshape(m, chunk), jnp.pad(vA, (0, pad)).reshape(m, chunk)
+        J = cBj[sB][None, :]; wB = tcw[cBj[sB]][None, :]
+        def body(M, q):
+            s, v = q; I = cAj[s][:, None]
+            C = sum(sg * pr.pair_contacts(pr.tc_dist(hic, k, I, J), tcw[I], wB, pr.tc_circ(hic, k, I, J), K=K) for k, sg in kars)
+            C = jnp.where(v[:, None] & vB[None, :], C, 0.0)
+            R = jax.ops.segment_sum(C.T, rB[sB], num_segments=kB).T
+            return M + jax.ops.segment_sum(R, rA[s], num_segments=kA), None
+        return jax.lax.scan(body, jnp.zeros((kA, kB)), (sA, vA))[0]
+    def nll(cis, kar):
+        num, Q = pr.conserve_trans(hic, kar, K); nb = jax.ops.segment_sum(num, bot, num_segments=hic.nbin)
+        mu = hd * (cis + nb[Aj][:, None] * nb[Bj][None, :] / Q)
+        return -jnp.sum(W * pr.nb_logpmf(Xj, mu, theta))
+    cps = [(min(c, nA), min(c, nB)) for c in caps if c < max(nA, nB)] + [(nA, nB)]
+    lA, lB = jnp.asarray([c[0] for c in cps]), jnp.asarray([c[1] for c in cps])
+    def branch(ca, cb):
+        def f(x):
+            mA, mB, ko, kn, cis = x
+            sA = jnp.nonzero(mA, size=ca, fill_value=0)[0]; sB = jnp.nonzero(mB, size=cb, fill_value=0)[0]
+            return cis + rect([(kn, 1.0), (ko, -1.0)], sA, jnp.arange(ca) < mA.sum(), sB, jnp.arange(cb) < mB.sum())
+        return f
+    br = [branch(*c) for c in cps]
+    def init(kar):
+        cis = rect([(kar, 1.0)], jnp.arange(nA), jnp.ones(nA, bool), jnp.arange(nB), jnp.ones(nB, bool))
+        return cis, nll(cis, kar)
+    def update(aux, ko, kn, i, j):
+        wi, wj = ko.wid[var_a[i]], ko.wid[var_a[j]]
+        mA = (ko.wid[uA] == wi) | (ko.wid[uA] == wj); mB = (ko.wid[uB] == wi) | (ko.wid[uB] == wj)
+        k = jnp.maximum(jnp.searchsorted(lA, mA.sum()), jnp.searchsorted(lB, mB.sum()))
+        cis = jax.lax.switch(k, br, (mA, mB, ko, kn, aux[0]))
+        return cis, nll(cis, kn)
+    return pr.Term(init, lambda aux: aux[1], update)

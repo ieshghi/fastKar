@@ -13,12 +13,9 @@ import numpy as np
 import pandas as pd
 
 
-def main(folder, out, n, seed, conserve, diag, batch=8):  # ~1.4 GB of GPU memory per wiring at 1 Mb whole genome (HG008)
-    g = pr.Graph.load(folder); hic = pr.HiC.load(folder, g)
+def sample_moves(g, f, n, seed, batch=8):
+    """n random wirings and one random search move from each, scored by f(b): data frame (node, cn, nll, nll_moved, dnll)"""
     nv = len(g.vnodes)
-    if nv == 0:
-        sys.exit('error: the graph has no variable nodes (no wiring choice to score)')
-    print(f'devices: {jax.devices()}; {nv} variable nodes, {hic.nbin} data bins, depth {hic.depth:.4g}', flush=True)
     B0 = np.asarray(pr.random_b(g, jax.random.PRNGKey(seed), n))
     rng = np.random.default_rng(seed)
     off = np.searchsorted(g.move_node, np.arange(nv)); nmv = np.bincount(g.move_node, minlength=nv)
@@ -26,11 +23,18 @@ def main(folder, out, n, seed, conserve, diag, batch=8):  # ~1.4 GB of GPU memor
     i, j = g.moves[off[nd] + rng.integers(0, nmv[nd])].T
     B1 = B0.copy(); r = np.arange(n)
     B1[r, i], B1[r, j] = B0[r, j], B0[r, i]
-    f = jax.jit(jax.vmap(lambda b: pr.nll(g, hic, b, conserve=conserve, diag=diag)))
-    E = lambda B: np.concatenate([np.asarray(f(B[k:k + batch])) for k in range(0, n, batch)])
+    F = jax.jit(jax.vmap(f))
+    E = lambda B: np.concatenate([np.asarray(F(B[k:k + batch])) for k in range(0, n, batch)])
     E0, E1 = E(B0), E(B1)
-    pd.DataFrame(dict(node=np.asarray(g.vnodes)[nd], cn=np.asarray(g.cn)[nd], nll=E0, nll_moved=E1, dnll=E1 - E0)).to_csv(
-        out, sep='\t', index=False)
+    return pd.DataFrame(dict(node=np.asarray(g.vnodes)[nd], cn=np.asarray(g.cn)[nd], nll=E0, nll_moved=E1, dnll=E1 - E0))
+
+def main(folder, out, n, seed, conserve, diag, batch=8):  # ~1.4 GB of GPU memory per wiring at 1 Mb whole genome (HG008)
+    g = pr.Graph.load(folder); hic = pr.HiC.load(folder, g)
+    nv = len(g.vnodes)
+    if nv == 0:
+        sys.exit('error: the graph has no variable nodes (no wiring choice to score)')
+    print(f'devices: {jax.devices()}; {nv} variable nodes, {hic.nbin} data bins, depth {hic.depth:.4g}', flush=True)
+    sample_moves(g, lambda b: pr.nll(g, hic, b, conserve=conserve, diag=diag), n, seed, batch).to_csv(out, sep='\t', index=False)
 
 
 if __name__ == '__main__':

@@ -54,7 +54,8 @@ def _compiled(g, terms_in, energy, T, block, K, vmap, use_p):
             i, j = moves[off[nd] + jax.random.randint(k2, (), 0, nmv[nd])]
             b = ko.b
             kn = kar(g, b.at[i].set(b[j]).at[j].set(b[i]))
-            aux2 = tuple(tm.update(a, ko, kn, i, j) for tm, a in zip(terms, aux))
+            aux2 = tuple(tm.update(a, ko, kn, i, j, jax.random.fold_in(k, 1000 + q)) if tm.keyed else tm.update(a, ko, kn, i, j)
+                         for q, (tm, a) in enumerate(zip(terms, aux)))  # keyed terms: a fresh key per proposal (k1-k3 unchanged)
             vo, vn = vals_of(aux), vals_of(aux2)
             Eo, En = Ef(vo, tt, p), Ef(vn, tt, p)
             dE = En - Eo
@@ -79,7 +80,7 @@ def _compiled(g, terms_in, energy, T, block, K, vmap, use_p):
 
     @jax.jit
     def reinit(S, t, p):  # drift control: aux from scratch; returns state, energy, values
-        aux = tuple(tm.init(kar(g, S['b'])) for tm in terms)
+        aux = tuple(tm.reinit(a, kar(g, S['b'])) if tm.reinit is not None else tm.init(kar(g, S['b'])) for tm, a in zip(terms, S['aux']))
         v = vals_of(aux)
         return dict(S, aux=aux), Ef(v, t, p), jnp.stack(v)
 

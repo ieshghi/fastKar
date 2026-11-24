@@ -322,8 +322,10 @@ def kar(g, b):
 
 class Term(NamedTuple):
     """a score with an incremental form (optimize.py): init(kar) -> aux; value(aux) -> scalar;
-    update(aux, kar_old, kar_new, i, j) -> aux after swapping rows i, j of b"""
-    init: Callable; value: Callable; update: Callable
+    update(aux, kar_old, kar_new, i, j) -> aux after swapping rows i, j of b.
+    keyed: update takes a 6th argument, a per-proposal random key (stochastic terms, e.g. scores.ecdna_score_noisy).
+    reinit: optional reinit(aux_old, kar) -> aux used at block boundaries instead of init(kar) (e.g. to keep a stored random draw)."""
+    init: Callable; value: Callable; update: Callable; keyed: bool = False; reinit: Any = None
 
 #### Hi-C forward model (port of fastKar R/forward.R + src/forward_kernel.cpp; constants from data/fastkar_model.json)
 
@@ -625,9 +627,12 @@ def expected_map(hic, kar, dcut=1e10, conserve=False):
                          trans=conserve_trans(hic, kar) if conserve else None)
 
 def score_pixels(hic, diag=False):
-    """upper-triangle pixels that are scored (and counted in rescale totals): both bins kept (hic.bin_keep), diagonal only if diag"""
+    """upper-triangle pixels that are scored (and counted in rescale totals): both bins kept (hic.bin_keep), diagonal only if diag;
+    if hic.pix_mask is set (nbin x nbin bool, symmetric; e.g. amplicon x off-amplicon bins, user 2026-11-23), only pixels where it is True"""
     k = np.asarray(hic.bin_keep, bool)
-    return np.triu(np.ones((hic.nbin, hic.nbin), bool), 0 if diag else 1) & k[:, None] & k[None, :]
+    P = np.triu(np.ones((hic.nbin, hic.nbin), bool), 0 if diag else 1) & k[:, None] & k[None, :]
+    pm = getattr(hic, 'pix_mask', None)
+    return P if pm is None else P & np.asarray(pm, bool)
 
 def nll_of_bins(hic, mu, theta=2.0, weighted=True, diag=False):
     """compmaps conventions: NB NLL of the bin map mu over the upper triangle, pixel weight widthprod / area0

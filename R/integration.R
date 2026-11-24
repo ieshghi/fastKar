@@ -1,37 +1,71 @@
-fastKar_ecdna = function(gg,mcool,amp,mask=NULL,amp_cn=8,min_amp_bp=5e5,pad=1e6,chrs=c(1:22,'X'),res=1e6,alpha=0.05){
+fastKar_ecdna = function(gg,mcool,amp,mask=NULL,amp_cn=8,min_amp_bp=5e5,pad=1e6,chrs=c(1:22,'X'),res=1e6,alpha=0.05,expected=c('cn','coverage')){
 	# ecDNA test (user, 2026-11-10): does the amplicon contact the whole genome more, per copy, than ordinary sequence does, on most chromosomes? One scale (res tiles from the mcool),
 	# no fit, no pseudocount, no trimming. amp: the amplicon footprint (GRanges, e.g. the JaBbA event footprint).
 	# 1. tiles: the mcool's res bins on chrs, dropping tiles with >= res / 2 masked. amplicon tiles: >= min_amp_bp inside CN >= amp_cn nodes of amp (if none, the one tile with the most such bp).
 	#    genome tiles: every node overlapping the tile has 1 <= CN < amp_cn (CN.bp > 0), and the tile is > pad from any CN >= amp_cn node
 	# 2. expected contacts between two tiles on different chromosomes: CN.bp x CN.bp (CN.bp = sum over the tile's graph nodes of CN x overlap bp)
+	#    expected = 'coverage' (user, 2026-11-23): the tiles' 1D coverage instead of CN.bp: cov = marginal of the raw map (all of the tile's contacts, cis + trans, diagonal once);
+	#    tile roles (step 1) stay CN-based. Removes assay-specific over/under-sampling of the amplicon (e.g. Pore-C fragment excess at COLO320 chr8/chr6).
 	# 3. per genome tile g (trans pairs only): r_g = log2[(OA_g / EA_g) / (OG_g / EG_g)], OA / EA = reads / expected with all amplicon tiles, OG / EG = same with all other genome tiles.
 	#    OA = 0 gives r = -Inf (below 0); tiles with EA = 0 (all amplicon tiles on their chromosome) or OG = 0 are dropped
 	# 4. per chromosome: median r_g; call: one-sided sign test across chromosomes, n_chr_pos of n_chr medians > 0 ~ Binomial(n_chr, 1/2); ecDNA if p < alpha
 	# Returns list(call, p, n_chr_pos, n_chr, med (median r_g), score (descriptive: log2[(sum OA / sum EA) / (sum OG / sum EG)]), n_amp_tiles, tiles, chr)
-	nodes = gg$nodes$gr; nd = gg$nodes$dt; nodes = GRanges(gsub('^chr','',as.character(seqnames(nodes))),ranges(nodes)); keep = as.character(seqnames(nodes)) %in% as.character(chrs)
-	nodes = nodes[keep]; cn = nd$cn[keep]; hi = reduce(nodes[cn>=amp_cn])
-	amp = reduce(GRanges(gsub('^chr','',as.character(seqnames(amp))),ranges(amp)))
 	G = paste0('resolutions/',format(res,scientific=FALSE)); on.exit(rhdf5::h5closeAll())
 	ch = gsub('^chr','',as.character(rhdf5::h5read(mcool,paste0(G,'/bins/chrom')))); st = as.vector(rhdf5::h5read(mcool,paste0(G,'/bins/start'))); en = as.vector(rhdf5::h5read(mcool,paste0(G,'/bins/end')))
-	tl = GRanges(ch,IRanges(st+1,en)); n = length(tl)
+	ro = ecdna_roles(gg,GRanges(ch,IRanges(st+1,en)),amp,mask,amp_cn,min_amp_bp,pad,chrs,res); n = nrow(ro); isA = ro$A; isG = ro$G; cnbp = ro$cnbp
+	px = data.table(i=as.vector(rhdf5::h5read(mcool,paste0(G,'/pixels/bin1_id')))+1L,j=as.vector(rhdf5::h5read(mcool,paste0(G,'/pixels/bin2_id')))+1L,
+		v=as.numeric(rhdf5::h5read(mcool,paste0(G,'/pixels/count'))))
+	expected = match.arg(expected)
+	if (expected=='coverage'){
+		cov = numeric(n); x = px[,.(v=sum(v)),by=i]; cov[x$i] = cov[x$i]+x$v; x = px[i!=j,.(v=sum(v)),by=j]; cov[x$j] = cov[x$j]+x$v
+		chi = ro$chr+1L; TA = tapply(cov*isA,chi,sum); TG = tapply(cov*isG,chi,sum)
+		ro$EA = cov*(sum(TA)-TA[chi]); ro$EG = cov*(sum(TG)-TG[chi])
+	}
+	px = px[ch[i]!=ch[j]]
+	OA = OG = numeric(n)
+	x = px[isA[i] & isG[j],.(v=sum(v)),by=j]; OA[x$j] = OA[x$j]+x$v; x = px[isG[i] & isA[j],.(v=sum(v)),by=i]; OA[x$i] = OA[x$i]+x$v
+	x = px[isG[i] & isG[j]]; x = rbind(x[,.(k=i,v)],x[,.(k=j,v)])[,.(v=sum(v)),by=k]; OG[x$k] = OG[x$k]+x$v
+	tiles = data.table(seqnames=ch,start=st,end=en,cnbp,OA,OG,EA=ro$EA,EG=ro$EG)[isG][EA>0 & OG>0][,r:=log2((OA/EA)/(OG/EG))][]
+	cm = tiles[,.(med=median(r),n_tiles=.N),by=seqnames]; npos = sum(cm$med>0); p = binom.test(npos,nrow(cm),0.5,alternative='greater')$p.value
+	list(call=if (p<alpha) 'ecDNA' else 'not ecDNA',p=p,n_chr_pos=npos,n_chr=nrow(cm),med=median(tiles$r),score=log2((sum(tiles$OA)/sum(tiles$EA))/(sum(tiles$OG)/sum(tiles$EG))),
+		n_amp_tiles=sum(isA),expected=expected,tiles=tiles,chr=cm)
+}
+
+amp_trans_roles = function(gg,tiles,amp,mask=NULL,bg_cn=8,pad=1e6,chrs=c(1:22,'X'),res=1e6){
+	# Bin roles of the amplicon x background trans NLL (kinf scores.py amp_trans_nll; user, 2026-11-24). tiles: GRanges. amp: the amplicon nodes' ranges.
+	# A: >= 1 bp of amp. B: not A, every overlapping node has CN < bg_cn (and some CN > 0), > pad from every ALT junction breakend (any CN). Both < res / 2 masked.
+	if (is.character(mask)) mask = readRDS(mask)
+	nochr = function(g) GRanges(gsub('^chr','',as.character(seqnames(g))),ranges(g))
+	tl = nochr(tiles); nodes = nochr(gg$nodes$gr); cn = gg$nodes$dt$cn; ch = as.character(seqnames(tl))
+	mbp = numeric(length(tl)); if (!is.null(mask)){R = reduce(nochr(mask)); o = findOverlaps(tl,R); s = tapply(width(pintersect(tl[queryHits(o)],R[subjectHits(o)])),queryHits(o),sum); mbp[as.integer(names(s))] = s}
+	o = findOverlaps(tl,nodes); mx = numeric(length(tl)); s = tapply(cn[subjectHits(o)],queryHits(o),max); mx[as.integer(names(s))] = s
+	be = nochr(unlist(gg$edges[gg$edges$dt$type=='ALT']$grl)); ok = ch %in% as.character(chrs) & mbp<res/2
+	A = ok & overlapsAny(tl,nochr(amp))
+	data.table(bin=seq_along(tl)-1L,chr=match(ch,unique(ch))-1L,A=A,B=ok & !A & mx>0 & mx<bg_cn & !overlapsAny(tl,be+pad))
+}
+ecdna_roles = function(gg,tiles,amp,mask=NULL,amp_cn=8,min_amp_bp=5e5,pad=1e6,chrs=c(1:22,'X'),res=1e6){
+	# Per-tile roles of the ecDNA statistic (fastKar_ecdna steps 1-2), shared by fastKar_ecdna() and the kinf ecDNA score (inst/python/kinf/scores.py ecdna_score;
+	# write this table as roles.csv next to a prep_data_for_py() problem, tiles = its bins.csv bins, in that order).
+	# tiles: GRanges (any chr style; e.g. an mcool's res bins). amp: amplicon (GRanges; e.g. the JaBbA event footprint or the node containing a FISH gene).
+	# Returns data.table, one row per tile: bin (0-based), chr (0-based index of the tile's chromosome in order of appearance), cnbp (sum over nodes of CN x overlap bp),
+	# A (amplicon tile: >= min_amp_bp inside CN >= amp_cn nodes of amp, among tiles < res / 2 masked; if none, the one tile with the most such bp),
+	# G (genome tile: < res / 2 masked, not amplicon, every overlapping node 1 <= CN < amp_cn, CN.bp > 0, > pad from any CN >= amp_cn node),
+	# EA, EG (expected trans contacts with all amplicon / genome tiles on other chromosomes: CN.bp x their summed CN.bp)
+	if (is.character(mask)) mask = readRDS(mask)
+	nochr = function(g) GRanges(gsub('^chr','',as.character(seqnames(g))),ranges(g))
+	nodes = nochr(gg$nodes$gr); nd = gg$nodes$dt; keep = as.character(seqnames(nodes)) %in% as.character(chrs)
+	nodes = nodes[keep]; cn = nd$cn[keep]; hi = reduce(nodes[cn>=amp_cn]); amp = reduce(nochr(amp))
+	tl = nochr(tiles); n = length(tl); ch = as.character(seqnames(tl))
 	ovbp = function(R){a = numeric(n); if (!length(R)) return(a); o = findOverlaps(tl,R); if (length(o)){s = tapply(as.numeric(width(pintersect(tl[queryHits(o)],R[subjectHits(o)]))),queryHits(o),sum); a[as.integer(names(s))] = s}; a}
-	mbp = if (is.null(mask)) numeric(n) else ovbp(reduce(GRanges(gsub('^chr','',as.character(seqnames(mask))),ranges(mask))))
+	mbp = if (is.null(mask)) numeric(n) else ovbp(reduce(nochr(mask)))
 	o = findOverlaps(tl,nodes); w = as.numeric(width(pintersect(tl[queryHits(o)],nodes[subjectHits(o)])))
 	cnbp = numeric(n); s = tapply(cn[subjectHits(o)]*w,queryHits(o),sum); cnbp[as.integer(names(s))] = s
 	mxcn = numeric(n); s = tapply(cn[subjectHits(o)],queryHits(o),max); mxcn[as.integer(names(s))] = s
 	ok = ch %in% as.character(chrs) & mbp<res/2; abp = ovbp(GenomicRanges::intersect(hi,amp))*ok
 	isA = abp>=min_amp_bp; if (!any(isA)){if (max(abp)==0) stop('no CN >= amp_cn sequence inside amp'); isA[which.max(abp)] = TRUE}
 	isG = ok & !isA & mxcn<amp_cn & cnbp>0 & !overlapsAny(tl,hi+pad)
-	px = data.table(i=as.vector(rhdf5::h5read(mcool,paste0(G,'/pixels/bin1_id')))+1L,j=as.vector(rhdf5::h5read(mcool,paste0(G,'/pixels/bin2_id')))+1L,
-		v=as.numeric(rhdf5::h5read(mcool,paste0(G,'/pixels/count'))))[ch[i]!=ch[j]]
-	OA = OG = numeric(n)
-	x = px[isA[i] & isG[j],.(v=sum(v)),by=j]; OA[x$j] = OA[x$j]+x$v; x = px[isG[i] & isA[j],.(v=sum(v)),by=i]; OA[x$i] = OA[x$i]+x$v
-	x = px[isG[i] & isG[j]]; x = rbind(x[,.(k=i,v)],x[,.(k=j,v)])[,.(v=sum(v)),by=k]; OG[x$k] = OG[x$k]+x$v
 	chi = match(ch,unique(ch)); TA = tapply(cnbp*isA,chi,sum); TG = tapply(cnbp*isG,chi,sum)
-	tiles = data.table(seqnames=ch,start=st,end=en,cnbp,OA,OG,EA=cnbp*(sum(TA)-TA[chi]),EG=cnbp*(sum(TG)-TG[chi]))[isG][EA>0 & OG>0][,r:=log2((OA/EA)/(OG/EG))][]
-	cm = tiles[,.(med=median(r),n_tiles=.N),by=seqnames]; npos = sum(cm$med>0); p = binom.test(npos,nrow(cm),0.5,alternative='greater')$p.value
-	list(call=if (p<alpha) 'ecDNA' else 'not ecDNA',p=p,n_chr_pos=npos,n_chr=nrow(cm),med=median(tiles$r),score=log2((sum(tiles$OA)/sum(tiles$EA))/(sum(tiles$OG)/sum(tiles$EG))),
-		n_amp_tiles=sum(isA),tiles=tiles,chr=cm)
+	data.table(bin=seq_len(n)-1L,chr=chi-1L,cnbp=cnbp,A=isA,G=isG,EA=cnbp*(sum(TA)-TA[chi]),EG=cnbp*(sum(TG)-TG[chi]))
 }
 
 fastKar_integration_tiles = function(gg,mcool,target,mask=NULL,amp_cn=8,flank=5e4,pad=1e6,chrs=c(1:22,'X'),res=1e6,alpha=0.05,nb=1,depth=NULL){
