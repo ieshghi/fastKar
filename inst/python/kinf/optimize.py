@@ -27,8 +27,8 @@ def sum_energy(values, t):
 _JIT = {}
 
 
-def _compiled(g, terms_in, energy, T, block, K, vmap, use_p):
-    key = (id(g), tuple(map(id, terms_in)), id(energy), id(T) if callable(T) else None, block, K, vmap, use_p)
+def _compiled(g, terms_in, energy, T, block, K, vmap, use_p, node_weights=None):
+    key = (id(g), tuple(map(id, terms_in)), id(energy), id(T) if callable(T) else None, block, K, vmap, use_p, node_weights)
     if key in _JIT:
         return _JIT[key][0]
     terms = [as_term(f) for f in terms_in]
@@ -37,6 +37,8 @@ def _compiled(g, terms_in, energy, T, block, K, vmap, use_p):
     vals_of = lambda aux: tuple(tm.value(a) for tm, a in zip(terms, aux))
     moves = jnp.asarray(g.moves); mnode = g.move_node; n_nodes = len(g.vnodes)
     off = jnp.asarray(np.searchsorted(mnode, np.arange(n_nodes))); nmv = jnp.asarray(np.bincount(mnode, minlength=n_nodes))
+
+    logw = None if node_weights is None else jnp.log(jnp.asarray(node_weights))
 
     def buf_insert(bn, bb, E, b):
         dup = jnp.any(jnp.abs(bn - E) <= 1e-9 * jnp.maximum(1.0, jnp.abs(E)))
@@ -50,7 +52,7 @@ def _compiled(g, terms_in, energy, T, block, K, vmap, use_p):
             ko, aux, bE, bb, bv, acc, bufE, bufb = c
             k, tt = x
             k1, k2, k3 = jax.random.split(k, 3)
-            nd = jax.random.randint(k1, (), 0, n_nodes)
+            nd = jax.random.randint(k1, (), 0, n_nodes) if logw is None else jax.random.categorical(k1, logw)
             i, j = moves[off[nd] + jax.random.randint(k2, (), 0, nmv[nd])]
             b = ko.b
             kn = kar(g, b.at[i].set(b[j]).at[j].set(b[i]))
@@ -91,7 +93,7 @@ def _compiled(g, terms_in, energy, T, block, K, vmap, use_p):
 
 
 def optimize(g, terms, energy=None, T=1.0, chains=16, steps=20000, block=500, seed=0, init=None, init_random=0,
-             t0=None, history_every=0, topk=1, vmap=False, log=print, params=None):
+             t0=None, history_every=0, topk=1, vmap=False, log=print, params=None, node_weights=None):
     """Metropolis search over wirings of g minimising energy(values, t); values = tuple of the terms' values.
     terms: Term or plain f(kar) -> scalar (jittable), a list of them. energy: (values, t) -> scalar, jittable, t = global
     step (traced); default sum(values). Each step the energy of the current and the proposed state are both computed at
@@ -104,6 +106,8 @@ def optimize(g, terms, energy=None, T=1.0, chains=16, steps=20000, block=500, se
     sorted: best + the 2*topk lowest-E states per chain, see
     problem.distinct_karyotypes), history (dict of arrays: step, chain, T, E, v0..), trace (dict: steps, best, cur (nblk, chains
     by rung)), summary.
+    node_weights: None (the node of a proposal is uniform over the variable nodes) or one weight per variable node (g.vnodes order), fixed
+    during the run, so proposals stay symmetric; 0 = the node is never proposed (frozen).
     params: None, or a pytree passed to the energy as energy(values, t, params) and traced (not baked into the compiled code), so
     calls that differ only in params (a new target, mixture weights) reuse the compiled block. Compiled functions are cached across
     calls on the identities of g, terms, energy and a callable T: pass the same objects (not new lambdas) to reuse them."""
@@ -117,7 +121,12 @@ def optimize(g, terms, energy=None, T=1.0, chains=16, steps=20000, block=500, se
         t0 = int(prev['t_end']) if prev else 0
     Tat = (lambda t: np.asarray(T(t), float)) if callable(T) else (lambda t: np.asarray(Ta))  # host: T per rung at step t
     K = 2 * topk if topk > 1 else 0
-    F = _compiled(g, terms_in, energy, T, block, K, vmap, params is not None)
+    nw = None
+    if node_weights is not None:
+        nw = tuple(float(x) for x in node_weights)
+        if len(nw) != len(g.vnodes) or min(nw) < 0 or not np.isfinite(sum(nw)) or sum(nw) <= 0:
+            raise ValueError('node_weights: one finite weight >= 0 per variable node, not all 0')
+    F = _compiled(g, terms_in, energy, T, block, K, vmap, params is not None, nw)
     terms, vals_of, start, bj, reinit, buf_insert = F['terms'], F['vals_of'], F['start'], F['bj'], F['reinit'], F['buf_insert']
     p = params
     energy = lambda v, t: F['Ef'](v, t, p)  # host-side evaluations below
