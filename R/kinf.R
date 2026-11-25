@@ -338,45 +338,56 @@ kinf_check = function(python = NULL, backend = c('local', 'slurm'), device = c('
   gM(if (mc) gr.nochr(gm$gr) else gr.chr(gm$gr), gm$dat)
 }
 
-# observed map and depth for kinf: an .mcool path is read at the finest resolution <= pix.size on target_region (depth from
-# estimate.depthratio() when NULL); a gMatrix needs depth
-.kinf_read_hic = function(hic, gg, pix.size, target_region, depth = NULL, ploidy = 2, verbose = TRUE){
+# observed map, depth and trans ratio for kinf: an .mcool path is read at the finest resolution <= pix.size on target_region. Depth and
+# trans.ratio NULL: both fitted by estimate.depthratio() (conserve FALSE: trans.ratio 1); only depth NULL: depth1 x K(1) / K(trans.ratio);
+# only trans.ratio NULL: 1. A gMatrix needs depth
+.kinf_read_hic = function(hic, gg, pix.size, target_region, depth = NULL, ploidy = 2, verbose = TRUE, trans.ratio = NULL,
+                          conserve = getOption('fastKar.conserve', TRUE)){
   if (is.character(hic)){
     if (tools::file_ext(hic) != 'mcool') stop('hic: give a gMatrix or an .mcool path')
     avail = as.integer(names(rhdf5::h5read(hic, '/resolutions')))
     if (!any(avail <= pix.size)) stop('no mcool resolution <= pix.size (available: ', paste(sort(avail), collapse = ', '), ')')
     res = max(avail[avail <= pix.size])
     if (verbose) message('reading ', hic, ' at ', res, ' bp')
-    if (is.null(depth)) depth = estimate.depthratio(hic, gg = gg, ploidy = ploidy)
+    if (is.null(depth)){
+      if (is.null(trans.ratio) && isTRUE(conserve)){
+        e = estimate.depthratio(hic, gg = gg, ploidy = ploidy); depth = e$depth; trans.ratio = e$trans.ratio
+      } else {
+        depth = as.numeric(estimate.depthratio(hic, gg = gg, ploidy = ploidy, fit.alpha = FALSE))
+        if (!is.null(trans.ratio) && isTRUE(conserve)) depth = depth * conserve_model()$K / conserve_model(trans.ratio)$K
+      }
+    }
     hic = .kinf_cooler(hic, res, target_region)
   } else if (is.null(depth)) stop('depth is required when hic is a gMatrix')
-  if (verbose) message('depth ', signif(depth, 4))
-  list(hic = hic, depth = depth)
+  if (is.null(trans.ratio)) trans.ratio = 1
+  if (verbose) message('depth ', signif(depth, 4), ', trans.ratio ', signif(trans.ratio, 4))
+  list(hic = hic, depth = depth, trans.ratio = trans.ratio)
 }
 
 #' Temperature scale for infer_karyotype(): NLL change of one local move from random wirings.
 #'
 #' Draws n_moves uniformly random wirings of gg (as the search's random starts) and from each makes one move as the search
 #' proposes it (a random variable node, then a random swap of two of its copies), scoring both with the exact NLL as
-#' infer_karyotype() does (conserve = getOption('fastKar.conserve', TRUE), no diagonal, shipped reference mask; depth from
-#' estimate.depthratio(), not rescaled). Prints quantiles of the random-wiring NLL and of |dNLL|.
+#' infer_karyotype() does (conserve = getOption('fastKar.conserve', TRUE), no diagonal, shipped reference mask; depth and trans ratio
+#' from estimate.depthratio(), not rescaled). Prints quantiles of the random-wiring NLL and of |dNLL|.
 #' @param gg gGraph with integer node and junction CN (as infer_karyotype())
 #' @param hic .mcool path (chr naming matched to gg)
 #' @param pix.size simulation tile size and mcool resolution (as infer_karyotype())
 #' @param target.region GRanges scored; default the whole graph
 #' @param n_moves number of random wirings, one move each
+#' @param trans.ratio as infer_karyotype()
 #' @return data.table, one row per move: node (variable node moved), cn (its CN), nll (random wiring), nll_moved, dnll
 #' @export
-temp.calibrate = function(gg, hic, pix.size = 1e6, target.region = NULL, n_moves = 1000){
+temp.calibrate = function(gg, hic, pix.size = 1e6, target.region = NULL, n_moves = 1000, trans.ratio = NULL){
   py = kinf_python()
   .kinf_check_graph(gg)
   if (is.null(target.region)) target.region = streduce(gg$nodes$gr)
   if (!is.character(hic)) stop('hic: give the .mcool path (the depth is estimated from it)')
-  h = .kinf_read_hic(hic, gg, pix.size, target.region)
+  h = .kinf_read_hic(hic, gg, pix.size, target.region, trans.ratio = trans.ratio)
   wd = tempfile('kinf_calib_'); pdir = file.path(wd, 'problem')
   dir.create(pdir, recursive = TRUE, showWarnings = FALSE)
   prep_data_for_py(gg = gg, gm = h$hic, depth = h$depth, purity = 1, pix.size = pix.size, target_region = target.region,
-                   write.to.folder = paste0(pdir, '/'))
+                   write.to.folder = paste0(pdir, '/'), trans.ratio = h$trans.ratio)
   out = file.path(wd, 'calib.tsv')
   cmd = c(py, file.path(kinf_dir(), 'calibrate.py'), pdir, out, as.integer(n_moves), 0L,
           as.integer(isTRUE(getOption('fastKar.conserve', TRUE))), 0L)
@@ -384,11 +395,14 @@ temp.calibrate = function(gg, hic, pix.size = 1e6, target.region = NULL, n_moves
   if (status != 0 || !file.exists(out)) stop('calibrate.py failed (status ', status, ')')
   d = data.table::fread(out)
   q = c(0, 0.1, 0.5, 0.9, 0.99, 1)
+  bad = !is.finite(d$nll) | !is.finite(d$nll_moved)  # states predicting negative counts (NLL = Inf in kinf)
+  if (any(bad)) message(sum(bad), ' of ', nrow(d), ' moves start from or reach a state with negative predicted counts (not in the quantiles)')
+  all = d; d = d[!bad]
   message('random-wiring NLL: ', paste(names(quantile(d$nll, q)), signif(quantile(d$nll, q), 6), collapse = '  '))
   nz = abs(d$dnll)[abs(d$dnll) > 1e-9 * pmax(1, abs(d$nll))]
   message('|dNLL| of one move (', length(nz), ' of ', nrow(d), ' moves change the NLL): ',
           if (length(nz)) paste(names(quantile(nz, q)), signif(quantile(nz, q), 4), collapse = '  ') else 'none')
-  d[]
+  all[]
 }
 
 #' Infer a karyotype (wiring of gg) from Hi-C by exact-NLL search (parallel tempering by default).
@@ -401,7 +415,8 @@ temp.calibrate = function(gg, hic, pix.size = 1e6, target.region = NULL, n_moves
 #'   is scored on this map's own bins (those overlapping target_region); load a finer map for a finer fit. An .mcool may
 #'   name chromosomes 'chr1' or '1' independently of the graph (matched on reading).
 #' @param depth Hi-C depth (fastKar convention). Required for a gMatrix; for an .mcool, estimated with
-#'   estimate.depthratio(hic, gg, ploidy = ploidy) when NULL (needs the mcool's 10 kb resolution; shipped reference mask).
+#'   estimate.depthratio(hic, gg, ploidy = ploidy) when NULL, together with trans.ratio (needs the mcool's 10 kb and 1 Mb
+#'   resolutions; shipped reference mask).
 #' @param pix.size simulation tile size (bp): the model is simulated on the data bins cut at pix.size and at node
 #'   boundaries, then summed into the bins. For an .mcool it also picks the resolution read.
 #' @param target_region GRanges to fit; default: the whole graph (streduce(gg$nodes$gr)).
@@ -444,6 +459,8 @@ temp.calibrate = function(gg, hic, pix.size = 1e6, target.region = NULL, n_moves
 #' @param diag score the diagonal (self-)pixels too (compmaps(if.diag = TRUE)) and include them in rescale totals; default
 #'   FALSE (2026-11-18: self-pixels are library dependent and not used for depth either).
 #' @param python kinf interpreter (default kinf_python()).
+#' @param trans.ratio library trans ratio (as forward_simulate()). NULL: fitted with the depth when depth is NULL too (conserve
+#'   only), else 1. Recorded in summary.
 #' @return list(gw = gWalk on gg, summary = list from summary.json, trace = data.table of the search curve
 #'   (best and per-rung NLL per block), workdir); with topk > 1 also kars (list of gWalks, best first) and nlls;
 #'   with history_every > 0 also history;
@@ -454,7 +471,7 @@ infer_karyotype = function(gg, hic, depth = NULL, pix.size = 1e6, target_region 
                            backend = c('local', 'slurm'), slurm = list(), wait = TRUE, workdir = NULL,
                            truth = NULL, topk = 1, rescale = FALSE, history_every = 0, init = NULL,
                            init_random = 0, conserve = getOption('fastKar.conserve', TRUE), diag = FALSE, mask = NULL, python = NULL,
-                           verbose = TRUE){
+                           verbose = TRUE, trans.ratio = NULL){
   method = match.arg(method); device = match.arg(device); backend = match.arg(backend)
   if (purity != 1) stop('purity != 1 is not supported by the Python model yet')
   py = kinf_python(python)
@@ -469,7 +486,7 @@ infer_karyotype = function(gg, hic, depth = NULL, pix.size = 1e6, target_region 
   if (backend == 'slurm' && grepl('^(/tmp|/var/tmp|/dev/shm)', workdir))
     warning('workdir ', workdir, ' is probably node-local; the Slurm job may not see it')
 
-  h = .kinf_read_hic(hic, gg, pix.size, target_region, depth, ploidy, verbose); hic = h$hic; depth = h$depth
+  h = .kinf_read_hic(hic, gg, pix.size, target_region, depth, ploidy, verbose, trans.ratio, conserve); hic = h$hic; depth = h$depth
 
   cpu_likely = device == 'cpu' || (backend == 'local' && device == 'auto' && identical(kinf_config()$build, 'cpu'))
   if (cpu_likely && chains * steps >= 2e5)
@@ -479,7 +496,7 @@ infer_karyotype = function(gg, hic, depth = NULL, pix.size = 1e6, target_region 
   pdir = file.path(workdir, 'problem')
   dir.create(pdir, recursive = TRUE, showWarnings = FALSE)
   prep_data_for_py(gg = gg, gm = hic, depth = depth, purity = purity, pix.size = pix.size,
-                   target_region = target_region, write.to.folder = paste0(pdir, '/'), truth = truth, mask = mask)
+                   target_region = target_region, write.to.folder = paste0(pdir, '/'), truth = truth, mask = mask, trans.ratio = h$trans.ratio)
   init_file = .kinf_init_file(init, workdir)
   job = .kinf_launch(problem = pdir, workdir = workdir, python = py,
                      args = list(method = method, chains = chains, steps = steps, block = block, tmin = tmin,

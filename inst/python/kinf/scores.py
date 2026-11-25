@@ -185,7 +185,8 @@ def amp_trans_nll(g, hic, roles, theta=2.0, caps=(256, 1024, 4096), chunk=256):
     different reference chromosomes, as an incremental Term. Expected = depth / 2 [cis along the walks + conserved trans num_A num_B / Q],
     the same as expected_map(conserve=True), computed only on A x B: aux = (cis A x B bin map without depth / 2, NLL). A move changes cis only
     for copies on the walks through the two swapped rows (A and B copies on them gathered into fixed-capacity buffers, capacity by
-    lax.switch; rows in chunks to bound memory); the trans part is rebuilt every move. Bins with bin_keep False are dropped."""
+    lax.switch; rows in chunks to bound memory); the trans part is rebuilt every move. Bins with bin_keep False are dropped.
+    +inf if any tiled bin's trans budget is negative (negative trans counts; only A x B is computed, so the budgets stand for the map)."""
     import problem as pr
     K = pr.get_constants(); hd = 0.5 * hic.depth
     keep = np.asarray(hic.bin_keep, bool)
@@ -217,7 +218,7 @@ def amp_trans_nll(g, hic, roles, theta=2.0, caps=(256, 1024, 4096), chunk=256):
     def nll(cis, kar):
         num, Q = pr.conserve_trans(hic, kar, K); nb = jax.ops.segment_sum(num, bot, num_segments=hic.nbin)
         mu = hd * (cis + nb[Aj][:, None] * nb[Bj][None, :] / Q)
-        return -jnp.sum(W * pr.nb_logpmf(Xj, mu, theta))
+        return jnp.where(jnp.any(nb < 0), jnp.inf, -jnp.sum(W * pr.nb_logpmf(Xj, mu, theta)))
     cps = [(min(c, nA), min(c, nB)) for c in caps if c < max(nA, nB)] + [(nA, nB)]
     lA, lB = jnp.asarray([c[0] for c in cps]), jnp.asarray([c[1] for c in cps])
     def branch(ca, cb):

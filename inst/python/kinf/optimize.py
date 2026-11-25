@@ -157,6 +157,9 @@ def optimize(g, terms, energy=None, T=1.0, chains=16, steps=20000, block=500, se
     stack = lambda L: jax.tree.map(lambda *x: jnp.stack(x), *L)
     unstack = lambda S, n: [jax.tree.map(lambda x: x[c], S) for c in range(n)]
     E = np.array([float(energy(vals_of(s['aux']), t0)) for s in states])
+    if not np.all(np.isfinite(E)):
+        raise ValueError(f'{int(np.sum(~np.isfinite(E)))} of {C} starting wirings have a non-finite energy (negative predicted counts: a walk whose cis exceeds K '
+                         'at this trans ratio); give valid starts (init) or a higher trans.ratio')
     swaps = ladder and C > 1
 
     hist = history_every > 0

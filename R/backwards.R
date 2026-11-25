@@ -23,8 +23,9 @@
 #'   noiseless forward_simulate() map on the export's tiles, summed into the data bins; i, j index rows of bins.csv).
 #'   gm_dat.csv holds the observed counts on the data bins (i, j index bins.csv rows); tiled_target.csv has each
 #'   tile's bin.id.
-#' @return named list of the exported tables (conserve.csv: Q_out of conserve_outside(), used by kinf with conserve = True).
-prep_data_for_py <- function(gg,gm,depth,purity=1,pix.size=1e5,target_region=NULL,write.to.folder=NULL,truth=NULL,mask=NULL){ 
+#' @param trans.ratio library trans ratio (as forward_simulate(); fitted by estimate.depthratio() together with depth)
+#' @return named list of the exported tables (conserve.csv: Q_out of conserve_outside(), trans_ratio and K of conserve_model(trans.ratio), used by kinf).
+prep_data_for_py <- function(gg,gm,depth,purity=1,pix.size=1e5,target_region=NULL,write.to.folder=NULL,truth=NULL,mask=NULL,trans.ratio=1){ 
   if (is.null(target_region)){
     target_region = gg$footprint
   }
@@ -107,7 +108,7 @@ prep_data_for_py <- function(gg,gm,depth,purity=1,pix.size=1e5,target_region=NUL
   
   # put in a named list and write to files for Python to read
   data.out = list(tiled_target = gr2dt(tiled.target),dedup_tiles = dedup.tiles, nodes = dedup.nodes, internal_edges = internal_edges, external_edges = external_edges,bins = gr2dt(bins),gm_dat = gm_rebin$dat,depth=depth,purity=purity,
-                  conserve = data.table(Q_out = conserve_outside(gg)$Q_out))  # genome outside the graph's nodes, for kinf's conserved trans term
+                  conserve = data.table(Q_out = conserve_outside(gg,trans.ratio)$Q_out,trans_ratio = trans.ratio,K = conserve_model(trans.ratio)$K))  # genome outside the graph's nodes, for kinf's conserved trans term
   if (!is.null(write.to.folder)){
     lapply(1:length(data.out),function(i){
       thisname = names(data.out)[i]
@@ -118,7 +119,7 @@ prep_data_for_py <- function(gg,gm,depth,purity=1,pix.size=1e5,target_region=NUL
   # (its tiles = the bins cut at pix.size and node boundaries = tiled_target.csv; on allelic graphs one tile per h1/h2 node,
   # both counted), then summed into the data bins: truth_expected.csv i,j index bins.csv rows
   if (!is.null(truth) && !is.null(write.to.folder)){
-    truth_sim = forward_simulate(truth,target_region=bins,pix.size=pix.size,depth=depth,purity=purity)
+    truth_sim = forward_simulate(truth,target_region=bins,pix.size=pix.size,depth=depth,purity=purity,trans.ratio=trans.ratio)
     # summed into the data bins (tiles nest in bins, so the rebin is an exact sum): i, j index bins.csv rows
     truth_sim = rebin_matrix(truth_sim,bins)
     write.csv(truth_sim$dat[,.(i,j,value)],paste0(write.to.folder,'truth_expected.csv'),row.names=FALSE)
@@ -127,7 +128,7 @@ prep_data_for_py <- function(gg,gm,depth,purity=1,pix.size=1e5,target_region=NUL
   return(data.out)
 }
 
-bestfit_search = function(graph,hic,nsample,depth,pix.size=NULL,target_region=NULL,topk=1,mc.cores=1,keep.circular=T,purity=1,verbose=F,rescale=F,if.diag=FALSE,mask=NULL){
+bestfit_search = function(graph,hic,nsample,depth,pix.size=NULL,target_region=NULL,topk=1,mc.cores=1,keep.circular=T,purity=1,verbose=F,rescale=F,if.diag=FALSE,mask=NULL,trans.ratio=1){
 	# pixels with a bin at least half in the reference mask are not scored nor counted in the rescale (2026-11-18, user: structures
 	# near masked regions cannot be resolved anyway). mask = NULL: shipped mask of the graph's build; FALSE: score every bin.
 	keep = .scoring_keep(hic$gr,mask,graph)
@@ -155,9 +156,9 @@ bestfit_search = function(graph,hic,nsample,depth,pix.size=NULL,target_region=NU
 		}
 	}
 	if (verbose==F){
-		sims = mclapply(gw,function(w){forward_simulate(w,target_region=sim_region,pix.size=pix.size,depth=depth,purity=purity,prepped=prepped)},mc.cores=mc.cores)
+		sims = mclapply(gw,function(w){forward_simulate(w,target_region=sim_region,pix.size=pix.size,depth=depth,purity=purity,prepped=prepped,trans.ratio=trans.ratio)},mc.cores=mc.cores)
 	}else{
-		sims = pbmclapply(gw,function(w){forward_simulate(w,target_region=sim_region,pix.size=pix.size,depth=depth,purity=purity,prepped=prepped)},mc.cores=mc.cores)
+		sims = pbmclapply(gw,function(w){forward_simulate(w,target_region=sim_region,pix.size=pix.size,depth=depth,purity=purity,prepped=prepped,trans.ratio=trans.ratio)},mc.cores=mc.cores)
 	}
 	# The genome-wide depth estimate can be off locally, so rescale all candidates by one shared factor
 	# to the observed total. Use the median candidate total so that no single sample sets it.

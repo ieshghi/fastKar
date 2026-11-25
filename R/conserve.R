@@ -10,6 +10,9 @@
 # K is fixed (diploid calibration on hg38 chr1-22 + X): K = D 2G + mean reference cis, so a diploid reference genome has
 # bp-weighted mean b = 1 (its trans equals the current model's) and S_ref = 2G. A fixed K makes the genome-wide total
 # contacts linear in copy number, as estimate.depthratio() assumes (depth per kept copy-bp).
+# trans.ratio (2026-11-24, model A): the library's trans density relative to GM12878. D = trans.ratio x interchrom_density, and K, S_ref
+# follow from that D (K = trans.ratio D 2G + mean reference cis); cis is unchanged. 1 = the GM12878 model. Fitted with the depth by
+# estimate.depthratio(); the two go together (depth = depth_1 K_1 / K).
 # On by default (2026-11-18); off with options(fastKar.conserve = FALSE) (or conserve = FALSE in forward_simulate(), simulate_walks(), simulate_diploid_map()).
 # Derivation and checks: ~/contexts/fastKar/docs/conservation_model_handoff.md.
 
@@ -21,15 +24,18 @@ conserve_chrlen_hg38 = c(`1` = 248956422, `2` = 242193529, `3` = 198295559, `4` 
 
 .conserve_cache = new.env(parent = emptyenv())
 
-#' Constants of the conserved trans term: D, F, G (= integral of F), K, S_ref. Built once per interchrom_density.
+#' Constants of the conserved trans term: D, F, G (= integral of F), K, S_ref. Built once per D (= trans.ratio x interchrom_density) and spline.
 #'
 #' F and G are the Hi-C kernel's own cumulative integrals (forward_FG_cpp(), the G of the pixel-integrated kernel), restarted
 #' at 10 kb: contacts below 10 kb are left out of F, since they are about the same for every bp, so K absorbs them.
+#' @param trans.ratio trans density relative to GM12878 (scales D; K and S_ref follow)
 #' @return list(D, z, F, G, K, S_ref, chrlen)
-conserve_model = function(){
-    D = fastKar::interchrom_density
+conserve_model = function(trans.ratio = 1){
+    if (!is.numeric(trans.ratio) || length(trans.ratio) != 1 || !is.finite(trans.ratio) || trans.ratio <= 0) stop('trans.ratio must be a single positive number')
+    D = trans.ratio * fastKar::interchrom_density
     z = environment(fastKar::splineobj$distance_spline)$z  # cache keyed on the spline too (K and S_ref depend on it)
-    m = .conserve_cache$model
+    key = sprintf('%.17g', D)
+    m = .conserve_cache[[key]]
     if (!is.null(m) && identical(m$D, D) && identical(m$z, z)) return(m)
     ka = forward_kernel_args(0); x0 = 1e4
     FG = function(s) forward_FG_cpp(as.numeric(s), ka$z, ka$lmin, ka$slope, ka$maxval, ka$maxval_density)
@@ -41,7 +47,7 @@ conserve_model = function(){
     L = m$chrlen; G2 = 2 * sum(L); refcis = .conserve_refint(m, 0, L, L)
     m$K = D * G2 + 2 * sum(refcis) / G2
     m$S_ref = sqrt(2 * sum(m$K * L - refcis) / D)
-    .conserve_cache$model = m
+    .conserve_cache[[key]] = m
     m
 }
 
@@ -66,10 +72,11 @@ conserve_model = function(){
 #'
 #' @param walks gWalk or list(graph, snode.id, circular) as in simulate_walks(); every walk counts (also those off the target)
 #' @param tiled.target,widthdt from prep_for_sim()
+#' @param trans.ratio as conserve_model()
 #' @return list(B = per-tile weight, replacing tiled.target$cn in the trans term; S; outside_bp = genome bp outside the graph's nodes)
-trans_weights = function(walks, tiled.target, widthdt){
+trans_weights = function(walks, tiled.target, widthdt, trans.ratio = 1){
     if (is.null(walks$graph)) stop('conserve = TRUE needs the genome graph: pass a gWalk or list(graph, snode.id, circular)')
-    m = conserve_model(); K = m$K; D = m$D
+    m = conserve_model(trans.ratio); K = m$K; D = m$D
     nd = data.table::as.data.table(walks$graph$nodes$dt)[, .(node.id, chr = as.character(seqnames), start, end, cn = as.numeric(cn))]
     nd[is.na(cn), cn := 0]
     sl = GenomeInfoDb::seqlengths(walks$graph$gr)
@@ -90,7 +97,7 @@ trans_weights = function(walks, tiled.target, widthdt){
         nd[res < 0, res := 0]
     }
     nd[, Iref := .conserve_refint(m, start - 1, end, L)]
-    og = conserve_outside(walks$graph)
+    og = conserve_outside(walks$graph, trans.ratio)
     S = sqrt((r[, sum(cn * (K * width - I))] + nd[, sum(res * (K * (end - start + 1) - Iref))] + og$Q_out) / D)
     # per tile: the walks' copies + the node's remaining copies
     tt = tiled.target
@@ -108,9 +115,10 @@ trans_weights = function(walks, tiled.target, widthdt){
 #' Chromosomes 1-22 + X at the graph's own lengths (else the calibration lengths), minus the graph's nodes, as 2 reference
 #' copies: Q_out = sum 2 (K w - I_ref). Used by trans_weights() and written by prep_data_for_py() for kinf.
 #' @param gg gGraph
+#' @param trans.ratio as conserve_model()
 #' @return list(Q_out, outside_bp)
-conserve_outside = function(gg){
-    m = conserve_model(); K = m$K
+conserve_outside = function(gg, trans.ratio = 1){
+    m = conserve_model(trans.ratio); K = m$K
     nd = data.table::as.data.table(gg$nodes$dt)[, .(chr = as.character(seqnames), start, end)]
     sl = GenomeInfoDb::seqlengths(gg$gr)
     key = names(m$chrlen); gchr = unique(nd$chr)
@@ -127,8 +135,9 @@ conserve_outside = function(gg){
 #'
 #' @param tiled.target data.table with seqnames, start, end, width
 #' @param seqlengths optional named chromosome lengths (else the hg38 calibration lengths; else the largest tile end)
-reference_trans_weights = function(tiled.target, seqlengths = NULL){
-    m = conserve_model()
+#' @param trans.ratio as conserve_model()
+reference_trans_weights = function(tiled.target, seqlengths = NULL, trans.ratio = 1){
+    m = conserve_model(trans.ratio)
     L = .conserve_lengths(tiled.target$seqnames, seqlengths, tiled.target$end)
     2 * (m$K * tiled.target$width - .conserve_refint(m, tiled.target$start - 1, tiled.target$end, L)) /
         (tiled.target$width * m$D * m$S_ref)

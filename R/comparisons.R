@@ -513,10 +513,19 @@ kept_bins = function(gr, mask = NULL, build = NULL){
 #' @param calib off-diagonal contacts per kept copy-bp per unit depth (GM12878 training; default the shipped depth_calibration)
 #' @param chrs chromosomes used
 #' @param mc.cores cores over chromosome pairs (.hic)
-#' @return depth, with attributes N, content (kept copy-bp), kept_bp
+#' @param fit.alpha also fit the library's trans ratio (R/transratio.R): the trans density relative to GM12878 that reproduces the
+#'   observed trans:cis ratio of quiet regions (needs gg; 1 Mb resolution). The depth is then depth1 x K(1) / K(trans.ratio), which keeps
+#'   the expected total of the conserved model at the observed one: depth and trans.ratio must be used together. Without gg, or when the
+#'   fit fails, trans.ratio = 1 and depth = depth1 (a failed fit warns).
+#' @param seeds one random karyotype per seed; trans.ratio = the median of their fits
+#' @param n_min fewest quiet bins for a fit
+#' @param bounds trans.ratio searched here; for each seed the lower end is raised to where every 1 Mb tile of its karyotype keeps a
+#'   trans budget >= 1% of K; a root outside gives that bound. Median at a bound: converged = FALSE and a warning.
+#' @return fit.alpha = FALSE: depth (numeric, with attributes N, content (kept copy-bp), kept_bp). TRUE: list(depth, trans.ratio,
+#'   converged, reason, depth1, fit = modal_cn, n_bins, R_obs, R_mod1, lower, per.seed, cis_obs_mod, trans_obs_mod, leak)
 #' @export
 estimate.depthratio = function(hic, gg = NULL, mask = NULL, ploidy = 2, purity = 1, calib = fastKar::depth_calibration,
-                               chrs = c(1:22, 'X'), mc.cores = 1){
+                               chrs = c(1:22, 'X'), mc.cores = 1, fit.alpha = TRUE, seeds = 42:44, n_min = 100, bounds = c(0.2, 10)){
     if (purity != 1) stop('estimate.depthratio: purity != 1 is not supported yet')
     res = 1e4
     mode = tools::file_ext(hic)
@@ -580,7 +589,16 @@ estimate.depthratio = function(hic, gg = NULL, mask = NULL, ploidy = 2, purity =
         }
     }
     depth = N / (calib * content)
-    structure(depth, N = N, content = content, kept_bp = bins[keep == TRUE, sum(width)])
+    depth = structure(depth, N = N, content = content, kept_bp = bins[keep == TRUE, sum(width)])
+    if (!fit.alpha) return(depth)
+    d1 = as.numeric(depth)
+    if (is.null(gg)){
+        message('estimate.depthratio: no graph, trans ratio not fitted (trans.ratio = 1)')
+        return(list(depth = d1, trans.ratio = 1, converged = FALSE, reason = 'no graph', depth1 = d1))
+    }
+    f = .fit_trans_ratio(hic, gg, d1, mask, seeds, n_min, bounds)
+    list(depth = d1 * conserve_model()$K / conserve_model(f$trans.ratio)$K, trans.ratio = f$trans.ratio, converged = f$converged, reason = f$reason, depth1 = d1,
+         fit = f[setdiff(names(f), c('trans.ratio', 'converged', 'reason'))])
 }
 
 #returns negative log likelihood of test data given true data, each pixel weighted by widthprod/area0

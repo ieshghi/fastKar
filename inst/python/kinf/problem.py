@@ -523,7 +523,7 @@ def _seg_cis(x1, x2, L, cyc, K):
 
 def conserve_trans(hic, kar, K=None):
     """(num per tile, Q) of the conserved trans term for the wiring kar (contact_model(trans=))"""
-    K = K or get_constants(); Kb = K['conserve_K']
+    K = K or get_constants(); Kb = hic.K  # K of the problem's trans ratio, not the JSON's
     e0 = 2 * jnp.asarray(hic.tc_uid); w = jnp.asarray(hic.tc_w)
     c0, c1 = kar.coord[e0], kar.coord[e0 + 1]
     xc = c0 + jnp.sign(c1 - c0) * jnp.asarray(hic.offL)  # tile-copy centre along its walk
@@ -577,6 +577,11 @@ class HiC:
         h.purity = float(pd.read_csv(folder + 'purity.csv')['x'].iloc[0])
         # genome outside the graph's nodes, for the conserved trans term (folders exported before 2026-11-14 have none)
         h.Q_out = float(rd('conserve')['Q_out'].iloc[0]) if os.path.exists(folder + 'conserve.csv') else float('nan')
+        # library trans ratio and its per copy-bp budget K (folders exported before 2026-11-24: ratio 1, K of the model JSON)
+        cv = rd('conserve') if os.path.exists(folder + 'conserve.csv') else None
+        new = cv is not None and 'trans_ratio' in cv.columns
+        h.trans_ratio = float(cv['trans_ratio'].iloc[0]) if new else 1.0
+        h.K = float(cv['K'].iloc[0]) if new else get_constants()['conserve_K']
         assert h.purity == 1.0, 'purity < 1 not ported'
         return h
 
@@ -623,7 +628,8 @@ def expected_map(hic, kar, dcut=1e10, conserve=False):
     trans term (as forward_simulate(conserve = TRUE))"""
     a = jnp.arange(len(hic.tc_uid)); I, J = a[:, None], a[None, :]
     return contact_model(tc_dist(hic, kar, I, J), jnp.asarray(hic.tc_w), jnp.asarray(hic.tc_tile),
-                         jnp.asarray(hic.tile_w), jnp.asarray(hic.tile_cn), hic.depth, dcut, C=tc_circ(hic, kar, I, J),
+                         jnp.asarray(hic.tile_w), jnp.asarray(hic.tile_cn), hic.depth, dcut,
+                         K=dict(get_constants(), rho=get_constants()['rho'] * hic.trans_ratio), C=tc_circ(hic, kar, I, J),
                          trans=conserve_trans(hic, kar) if conserve else None)
 
 def score_pixels(hic, diag=False):
@@ -638,11 +644,13 @@ def nll_of_bins(hic, mu, theta=2.0, weighted=True, diag=False):
     """compmaps conventions: NB NLL of the bin map mu over the upper triangle, pixel weight widthprod / area0
     (area0 = median(bin width)^2; weighted=False: 1), observed counts rounded (HiC.load). diag: include the diagonal (self-)pixels
     (compmaps(if.diag = TRUE)); default False since 2026-11-18 (= compmaps(if.diag = FALSE)). Only pixels between kept bins
-    (hic.bin_keep; = compmaps(mask = keep))"""
+    (hic.bin_keep; = compmaps(mask = keep)). +inf if any bin pair of the map (scored or not) has a negative expected count: possible
+    at a low trans ratio, when a long walk's cis exceeds K; the search rejects such states (nb_logpmf gives them log p = 0)"""
     w = hic.bin_w; n = hic.nbin
     wp = jnp.asarray(w[:, None] * w[None, :]) / np.median(w) ** 2 if weighted else jnp.ones((n, n))
     tri = jnp.asarray(score_pixels(hic, diag))
-    return -jnp.sum(jnp.where(tri, wp * nb_logpmf(jnp.asarray(hic.x_obs), mu, theta), 0.0))
+    L = -jnp.sum(jnp.where(tri, wp * nb_logpmf(jnp.asarray(hic.x_obs), mu, theta), 0.0))
+    return jnp.where(jnp.any(mu < 0), jnp.inf, L)
 
 def nll(g, hic, b, theta=2.0, weighted=True, conserve=False, diag=False):
     """full NLL of the wiring b on the data bins"""

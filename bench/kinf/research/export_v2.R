@@ -17,7 +17,7 @@ region = parse.gr("1:34603609-37500000,2:121488406-123511096,5:138827707-1405528
 wsamp = readRDS(paste0(root,'sampled_walks_chr3.rds'))
 skov.bench = wsamp[[1]]$graph
 skov.hic = cooler(pairs[pair=='SK-OV-3']$mcool, res=as.integer(1e4), gr=region)
-skov.depth = estimate.depthratio(pairs[pair=='SK-OV-3']$mcool)
+skov.depth = estimate.depthratio(pairs[pair=='SK-OV-3']$mcool, fit.alpha=FALSE)
 cat('depth',skov.depth,'\n')
 dir.create(outdir,recursive=TRUE,showWarnings=FALSE)
 mk = function(f){dir.create(f,showWarnings=FALSE);paste0(f,'/')}

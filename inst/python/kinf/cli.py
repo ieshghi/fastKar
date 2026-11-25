@@ -138,7 +138,7 @@ def main():
         log(f'top {len(top)} karyotypes, NLL - best: ' + ' '.join(f"{t['E'] - best['E']:.3g}" for t in top))
     r = res['summary']
     summ = dict(problem=os.path.abspath(folder), device=str(devs[0].platform), depth=None if hic is None else hic.depth,
-                depth_ratio=depth_ratio, n_walks=len(wk), n_circular=int(sum(circular)),
+                trans_ratio=None if hic is None else hic.trans_ratio, depth_ratio=depth_ratio, n_walks=len(wk), n_circular=int(sum(circular)),
                 conserve=bool(a.conserve), diag=dg, method=a.method, seed=a.seed, chains=r['chains'], steps=r['steps'], block=r['block'],
                 temps=[float(t) for t in temps], best_nll=best['E'], best_rel=best['E'] - ref,
                 n_var_nodes=r['n_var_nodes'], n_moves=r['n_moves'])

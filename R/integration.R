@@ -110,7 +110,7 @@ fastKar_integration_tiles = function(gg,mcool,target,mask=NULL,amp_cn=8,flank=5e
 	t[,q:=(OG/EG)/median(OG/EG)][,E:=cnbp*acnbp*fastKar::interchrom_density][,cis:=0]
 	ia = which(isA); hc = intersect(unique(t$seqnames),unique(ch[ia]))
 	if (length(hc)){
-		if (is.null(depth)) depth = estimate.depthratio(mcool,gg=gg,mask=mask,ploidy=ploidy)
+		if (is.null(depth)) depth = estimate.depthratio(mcool,gg=gg,mask=mask,ploidy=ploidy,fit.alpha=FALSE)
 		kern = forward_kernel_args(0)  # the Hi-C kernel's pixel integral over bp(a) x bp(g) (the spline is a point density)
 		pix = function(wa,wb,d) forward_pixel_cpp(wa,wb,d,kern$z,kern$lmin,kern$slope,kern$maxval,kern$maxval_density)
 		for (cc in hc){a = ia[ch[ia]==cc]; k = which(t$seqnames==cc)

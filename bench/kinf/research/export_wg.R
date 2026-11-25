@@ -41,7 +41,7 @@ for (i in 1:ntruth){
 mc = p$mcool; ploidy = p$ploidy; if (is.null(ploidy) || is.na(ploidy)) ploidy = 2
 avail = as.integer(names(rhdf5::h5read(mc, '/resolutions'))); res_use = max(avail[avail <= pix])
 gm = cooler(mc, res=res_use, gr=ft)
-dep = estimate.depthratio(mc, ploidy=ploidy)
+dep = estimate.depthratio(mc, ploidy=ploidy, fit.alpha=FALSE)
 prep_data_for_py(gg=gg, gm=gm, depth=dep, pix.size=pix, target_region=ft, write.to.folder=mk(paste0(outdir, 'realdata')))
 man[[length(man)+1]] = data.table(folder='realdata', depth=dep, pix_size=pix, mcool_res=res_use, ploidy=ploidy)
 fwrite(rbindlist(man, fill=TRUE), paste0(outdir, 'manifest.csv'))
