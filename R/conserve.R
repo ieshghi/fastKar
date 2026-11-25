@@ -68,15 +68,16 @@ conserve_model = function(trans.ratio = 1){
     L
 }
 
-#' Per-tile trans weights B of a set of walks under the conserved trans term
+#' Cis contacts of a set of walks over the whole genome (closed form; used by both trans models)
 #'
 #' @param walks gWalk or list(graph, snode.id, circular) as in simulate_walks(); every walk counts (also those off the target)
 #' @param tiled.target,widthdt from prep_for_sim()
-#' @param trans.ratio as conserve_model()
-#' @return list(B = per-tile weight, replacing tiled.target$cn in the trans term; S; outside_bp = genome bp outside the graph's nodes)
-trans_weights = function(walks, tiled.target, widthdt, trans.ratio = 1){
-    if (is.null(walks$graph)) stop('conserve = TRUE needs the genome graph: pass a gWalk or list(graph, snode.id, circular)')
-    m = conserve_model(trans.ratio); K = m$K; D = m$D
+#' @return list(phi = per tile, cis contacts of its copies (walks + remaining graph copies); cnw = per tile, copy-bp of those copies;
+#'   cis, G = cis contacts and copy-bp of the whole genome (walks, remaining graph copies, 2 reference copies outside the graph); outside_bp)
+#' @noRd
+.walk_cis = function(walks, tiled.target, widthdt){
+    if (is.null(walks$graph)) stop('the conserved trans term needs the genome graph: pass a gWalk or list(graph, snode.id, circular)')
+    m = conserve_model()  # F, G only: they do not depend on the trans ratio
     nd = data.table::as.data.table(walks$graph$nodes$dt)[, .(node.id, chr = as.character(seqnames), start, end, cn = as.numeric(cn))]
     nd[is.na(cn), cn := 0]
     sl = GenomeInfoDb::seqlengths(walks$graph$gr)
@@ -97,17 +98,77 @@ trans_weights = function(walks, tiled.target, widthdt, trans.ratio = 1){
         nd[res < 0, res := 0]
     }
     nd[, Iref := .conserve_refint(m, start - 1, end, L)]
-    og = conserve_outside(walks$graph, trans.ratio)
-    S = sqrt((r[, sum(cn * (K * width - I))] + nd[, sum(res * (K * (end - start + 1) - Iref))] + og$Q_out) / D)
+    og = conserve_outside(walks$graph)
     # per tile: the walks' copies + the node's remaining copies
     tt = tiled.target
-    num = numeric(nrow(tt))
-    bw = r[!is.na(orig), .(v = sum(cn * (K * width - I))), by = orig]
-    num[bw$orig] = bw$v
+    phi = cnw = numeric(nrow(tt))
+    bw = r[!is.na(orig), .(v = sum(cn * I), b = sum(cn * width)), by = orig]
+    phi[bw$orig] = bw$v; cnw[bw$orig] = bw$b
     res = nd$res[match(tt$node.id, nd$node.id)]; res[is.na(res)] = 0
     ttL = .conserve_lengths(tt$seqnames, sl, tt$end)
-    num = num + res * (K * tt$width - .conserve_refint(m, tt$start - 1, tt$end, ttL))
-    list(B = num / (tt$width * D * S), S = S, outside_bp = og$outside_bp)
+    phi = phi + res * .conserve_refint(m, tt$start - 1, tt$end, ttL)
+    cnw = cnw + res * tt$width
+    list(phi = phi, cnw = cnw, outside_bp = og$outside_bp,
+         cis = r[, sum(cn * I)] + nd[, sum(res * Iref)] + 2 * og$outside_bp * m$K - og$Q_out,
+         G = r[, sum(cn * width)] + nd[, sum(res * (end - start + 1))] + 2 * og$outside_bp)
+}
+
+#' Per-tile trans weights B of a set of walks under the conserved trans term
+#'
+#' @param walks gWalk or list(graph, snode.id, circular) as in simulate_walks(); every walk counts (also those off the target)
+#' @param tiled.target,widthdt from prep_for_sim()
+#' @param trans.ratio as conserve_model()
+#' @return list(B = per-tile weight, replacing tiled.target$cn in the trans term; S; outside_bp = genome bp outside the graph's nodes)
+trans_weights = function(walks, tiled.target, widthdt, trans.ratio = 1){
+    m = conserve_model(trans.ratio)
+    x = .walk_cis(walks, tiled.target, widthdt)
+    S = sqrt((m$K * x$G - x$cis) / m$D)
+    list(B = (m$K * x$cnw - x$phi) / (tiled.target$width * m$D * S), S = S, outside_bp = x$outside_bp)
+}
+
+# Fixed trans fraction model (2026-11-25, derivation ~/public_html/reports/balanced_trans_model; alpha = not NULL). The map is
+#   M_IJ = (K / G) [ (1 - alpha) C_IJ / Fbar + alpha n_I n_J / G ],   alpha n_I = cnw_I - (1 - alpha) phi_I / Fbar
+# C = walk cis, phi_I = its total over the copies of tile I, Fbar = its mean per copy-bp over the whole genome, G = copy-bp of the genome.
+# Only the shape of the cis kernel matters. alpha and K are fixed across karyotypes. Depth is per copy-bp: K / G = contact_ends_per_bp_1x x depth.
+
+# contact ends per copy-bp at depth 1 (10 kb tiles, own tile left out) of GM12878, and its trans fraction (estimated 2026-11-25, iraj_blog.R)
+contact_ends_per_bp_1x = 0.004590656
+alpha_gm12878 = 0.325  # default trans fraction of simulations and of failed fits
+
+# alpha argument of the simulators -> number, or NULL = the previous model (trans.ratio / conserve). Default option fastKar.alpha (FALSE: previous
+# model), else alpha_gm12878; a default gives way to trans.ratio != 1, conserve = FALSE and the long-read models
+.resolve_alpha = function(alpha, default, trans.ratio = 1, conserve = TRUE, model = 0){
+    if (is.null(alpha) || isFALSE(alpha)) return(NULL)
+    if (trans.ratio != 1 || !isTRUE(conserve) || model != 0){
+        if (default) return(NULL)
+        stop('alpha (fixed trans fraction model) needs model = 0 and no trans.ratio / conserve = FALSE')
+    }
+    alpha
+}
+
+#' Cis contacts per copy-bp between adjacent 10 kb tiles at < 10 kb, which F (restarted at 10 kb) leaves out: 2 int_0^10kb rho(s) s / 10kb ds
+#' @noRd
+.conserve_adjacent = function(){
+    ka = forward_kernel_args(0); h = exp(ka$lmin)
+    stopifnot(isTRUE(all.equal(h, 1e4)), ka$slope > -2)
+    2 * distance_density(h) * h / (ka$slope + 2)  # power law below the first knot
+}
+
+#' Amplitude and trans weights of the fixed trans fraction model
+#'
+#' @param phi,cnw per-tile cis contacts and copy-bp; width tile widths; cis, G whole-genome totals (.walk_cis())
+#' @param alpha trans fraction of all contacts, in (0, 1)
+#' @param E cis per copy-bp added to phi and cis (.conserve_adjacent())
+#' @return list(amp = cis amplitude per unit depth 1 (fastKar's depth, 2 copies); rho, B = the trans density and per-tile weight of
+#'   forward_assemble_cpp(), amp rho B_I B_J w_I w_J = (K / G) alpha n_I n_J / G; n, Fbar)
+#' @noRd
+.alpha_weights = function(phi, cnw, width, cis, G, alpha, E = .conserve_adjacent()){
+    if (!is.numeric(alpha) || length(alpha) != 1 || !is.finite(alpha) || alpha <= 0 || alpha >= 1) stop('alpha must be a single number in (0, 1)')
+    Fbar = cis / G + E
+    n = (cnw - (1 - alpha) * (phi + E * cnw) / Fbar) / alpha
+    if (any(n < -1e-9 * cnw)) stop(structure(class = c('negative_trans', 'error', 'condition'), list(call = NULL, message = paste0(sum(n < -1e-9 * cnw),
+        ' tiles have negative trans contacts at alpha = ', signif(alpha, 3), ': this karyotype is not possible at this trans fraction'))))
+    list(amp = contact_ends_per_bp_1x * (1 - alpha) / Fbar, rho = alpha * Fbar / ((1 - alpha) * G), B = n / width, n = n, Fbar = Fbar)
 }
 
 #' Contribution of the genome outside a graph's nodes to D S^2 of the conserved trans term
@@ -141,4 +202,452 @@ reference_trans_weights = function(tiled.target, seqlengths = NULL, trans.ratio 
     L = .conserve_lengths(tiled.target$seqnames, seqlengths, tiled.target$end)
     2 * (m$K * tiled.target$width - .conserve_refint(m, tiled.target$start - 1, tiled.target$end, L)) /
         (tiled.target$width * m$D * m$S_ref)
+}
+
+# ---- estimation: depth and trans ratio of the previous model (estimate.depthratio()), depth and trans fraction of the fixed trans fraction model (estimate.alpha())
+
+#' Hi-C depth from total off-diagonal contacts per unit of genomic content
+#'
+#' depth = N / (calib x C). N = contacts between distinct kept 10 kb bins (each pixel once; the 10 kb self-pixels are left out, so
+#' library differences in very short-range contacts do not set the depth), C = kept copy-bp
+#' (sum over kept bins of bp x CN: graph node CN where the graph has nodes, ploidy elsewhere and everywhere without a graph).
+#' A bin is kept if < half of it is in the reference mask. calib = contacts per kept copy-bp per unit depth on GM12878 at the
+#' training depth (valid-pair coverage, per scripts/modeltraining.R), so GM12878 returns the training depth and depth is in
+#' GM12878-equivalent valid-pair coverage. forward_simulate() takes this depth and halves it to the haploid depth.
+#' Replaces the old formula (sum of the 1 Mb map x 300 / 3e9 x 2 / ploidy), 2026-11-18.
+#' @param hic .hic or .mcool path (raw counts; needs the 10 kb resolution)
+#' @param gg optional gGraph with node CN (same build as hic); bp not covered by its nodes get CN = ploidy
+#' @param mask reference mask (GRanges or .rds path) of the build of hic; NULL = the shipped mask
+#'   (inst/extdata/mask_{hg19,hg38}.rds), build picked from the chr1 length in the file
+#' @param ploidy CN outside the graph (everywhere when gg is NULL)
+#' @param purity only 1 is supported (normal contamination not handled yet)
+#' Works at 10 kb only (the resolution of the calibration and of the excluded self-pixels).
+#' @param calib off-diagonal contacts per kept copy-bp per unit depth (GM12878 training; default the shipped depth_calibration)
+#' @param chrs chromosomes used
+#' @param mc.cores cores over chromosome pairs (.hic)
+#' @param fit.alpha also fit the library's trans ratio (below): the trans density relative to GM12878 that reproduces the
+#'   observed trans:cis ratio of quiet regions (needs gg; 1 Mb resolution). The depth is then depth1 x K(1) / K(trans.ratio), which keeps
+#'   the expected total of the conserved model at the observed one: depth and trans.ratio must be used together. Without gg, or when the
+#'   fit fails, trans.ratio = 1 and depth = depth1 (a failed fit warns).
+#' @param seeds one random karyotype per seed; trans.ratio = the median of their fits
+#' @param n_min fewest quiet bins for a fit
+#' @param bounds trans.ratio searched here; for each seed the lower end is raised to where every 1 Mb tile of its karyotype keeps a
+#'   trans budget >= 1% of K; a root outside gives that bound. Median at a bound: converged = FALSE and a warning.
+#' @return fit.alpha = FALSE: depth (numeric, with attributes N, content (kept copy-bp), kept_bp). TRUE: list(depth, trans.ratio,
+#'   converged, reason, depth1, fit = modal_cn, n_bins, R_obs, R_mod1, lower, per.seed, cis_obs_mod, trans_obs_mod, leak)
+#' @export
+estimate.depthratio = function(hic, gg = NULL, mask = NULL, ploidy = 2, purity = 1, calib = fastKar::depth_calibration,
+                               chrs = c(1:22, 'X'), mc.cores = 1, fit.alpha = TRUE, seeds = 42:44, n_min = 100, bounds = c(0.2, 10)){
+    if (purity != 1) stop('estimate.depthratio: purity != 1 is not supported yet')
+    res = 1e4
+    mode = tools::file_ext(hic)
+    if (mode == 'hic'){
+        cl = strawr::readHicChroms(hic); cname = cl$name; clen = as.numeric(cl$length)
+    } else if (mode == 'mcool'){
+        cl = rhdf5::h5read(hic, paste0('/resolutions/', as.integer(res), '/chroms')); cname = cl$name; clen = as.numeric(cl$length)
+    } else stop('estimate.depthratio: .hic or .mcool only')
+    bare = sub('^chr', '', cname)
+    mask = .read_mask(mask, .build_from_chr1(clen[match('1', bare)]))
+    sel = match(chrs, bare)
+    if (any(is.na(sel))) stop('estimate.depthratio: chromosomes missing from ', hic, ': ', paste(chrs[is.na(sel)], collapse = ', '))
+    clen = setNames(clen[sel], chrs); cname = setNames(cname[sel], chrs)
+    # kept 10 kb bins
+    bins = gr2dt(gr.tile(si2gr(clen), res))[, .(seqnames = as.character(seqnames), start, end, width)]
+    bgr = GenomicRanges::GRanges(bins$seqnames, IRanges::IRanges(bins$start, bins$end))
+    o = GenomicRanges::findOverlaps(bgr, mask)
+    mbp = tapply(BiocGenerics::width(GenomicRanges::pintersect(bgr[S4Vectors::queryHits(o)], mask[S4Vectors::subjectHits(o)])), S4Vectors::queryHits(o), sum)
+    bins[, masked := 0][as.integer(names(mbp)), masked := as.numeric(mbp)][, keep := masked < width/2]
+    # kept copy-bp: bp-weighted graph CN of each kept bin
+    if (is.null(gg)){
+        bins[, cn := ploidy]
+    } else {
+        nd = data.table::as.data.table(gg$nodes$dt)[, .(chr = sub('^chr', '', as.character(seqnames)), start, end, cn = as.numeric(cn))][is.na(cn), cn := 0]
+        ngr = GenomicRanges::GRanges(nd$chr, IRanges::IRanges(nd$start, nd$end))
+        o = GenomicRanges::findOverlaps(bgr, ngr)
+        cbp = tapply(BiocGenerics::width(GenomicRanges::pintersect(bgr[S4Vectors::queryHits(o)], ngr[S4Vectors::subjectHits(o)])) * nd$cn[S4Vectors::subjectHits(o)],
+                     S4Vectors::queryHits(o), sum)
+        nbp = tapply(BiocGenerics::width(GenomicRanges::pintersect(bgr[S4Vectors::queryHits(o)], ngr[S4Vectors::subjectHits(o)])), S4Vectors::queryHits(o), sum)
+        bins[, cn := ploidy][as.integer(names(cbp)), cn := (as.numeric(cbp) + ploidy * (width - as.numeric(nbp))) / width]  # bp outside the graph's nodes: ploidy
+    }
+    content = bins[keep == TRUE, sum(width * cn)]
+    # N: kept x kept pixels, each once (upper triangle), 10 kb self-pixels excluded
+    keepl = split(bins$keep, factor(bins$seqnames, levels = chrs))
+    if (mode == 'hic'){
+        pr = data.table::CJ(a = seq_along(chrs), b = seq_along(chrs))[a <= b]
+        Ns = parallel::mclapply(seq_len(nrow(pr)), function(r){
+            A = chrs[pr$a[r]]; B = chrs[pr$b[r]]
+            x = data.table::as.data.table(strawr::straw('NONE', hic, cname[[A]], cname[[B]], 'BP', as.integer(res)))
+            if (!nrow(x)) return(0)
+            xi = as.integer(x$x/res) + 1L; yi = as.integer(x$y/res) + 1L
+            sum(x$counts[keepl[[A]][xi] & keepl[[B]][yi] & (A != B | xi != yi)])
+        }, mc.cores = mc.cores)
+        N = sum(unlist(Ns))
+    } else {
+        grp = paste0('/resolutions/', as.integer(res))
+        bc = rhdf5::h5read(hic, paste0(grp, '/bins/chrom')); bs = rhdf5::h5read(hic, paste0(grp, '/bins/start'))
+        bc = sub('^chr', '', as.character(bc))
+        off = bins[, .(o = .I[1] - 1L), by = seqnames]; off = setNames(off$o, off$seqnames)
+        gid = ifelse(bc %in% chrs, off[bc] + as.integer(bs/res) + 1L, NA_integer_)  # file bin -> our bin
+        kb = !is.na(gid) & bins$keep[ifelse(is.na(gid), 1L, gid)]
+        dims = rhdf5::h5ls(hic)
+        np = as.numeric(dims$dim[dims$group == paste0(grp, '/pixels') & dims$name == 'count'])
+        chunk = 5e7; N = 0
+        for (s in seq(1, np, by = chunk)){
+            ix = list(seq(s, min(np, s + chunk - 1)))
+            b1 = rhdf5::h5read(hic, paste0(grp, '/pixels/bin1_id'), index = ix) + 1L
+            b2 = rhdf5::h5read(hic, paste0(grp, '/pixels/bin2_id'), index = ix) + 1L
+            ct = rhdf5::h5read(hic, paste0(grp, '/pixels/count'), index = ix)
+            N = N + sum(as.numeric(ct[kb[b1] & kb[b2] & b1 != b2]))
+        }
+    }
+    depth = N / (calib * content)
+    depth = structure(depth, N = N, content = content, kept_bp = bins[keep == TRUE, sum(width)])
+    if (!fit.alpha) return(depth)
+    d1 = as.numeric(depth)
+    if (is.null(gg)){
+        message('estimate.depthratio: no graph, trans ratio not fitted (trans.ratio = 1)')
+        return(list(depth = d1, trans.ratio = 1, converged = FALSE, reason = 'no graph', depth1 = d1))
+    }
+    f = .fit_trans_ratio(hic, gg, d1, mask, seeds, n_min, bounds)
+    list(depth = d1 * conserve_model()$K / conserve_model(f$trans.ratio)$K, trans.ratio = f$trans.ratio, converged = f$converged, reason = f$reason, depth1 = d1,
+         fit = f[setdiff(names(f), c('trans.ratio', 'converged', 'reason'))])
+}
+
+# Library trans ratio (model A, 2026-11-24): the trans density of a library relative to GM12878, fitted on quiet regions; used by
+# estimate.depthratio(fit.alpha = TRUE). Port of the blog's al_comp() / al_eval() / al_fit() (iraj_blog.R, 2026-11-24).
+# Quiet bins: 1 Mb bins inside regions > 5 Mb from any ALT junction (CN > 0), loose end (CN > 0) and chromosome end, less than half
+# masked, at one CN = the graph's bp-modal CN. R = (inter-chromosomal contacts per CN_i CN_j) / (cis contacts per copy at 1-5 Mb, same
+# region). The ratio is fitted so that R of one random karyotype = observed R (depth cancels). Simulated inter-chromosomal pixels include cis
+# across translocations. Cis does not depend on the ratio and the trans budgets are linear in it, so each karyotype is simulated once.
+
+# 1 Mb raw counts on chr1-22 + X: bins (id, chr without prefix, start, end) and pixels i <= j (ids)
+.read_1mb = function(hic, chrs = c(1:22, 'X'), res = 1e6){
+    if (tools::file_ext(hic) == 'hic'){
+        cl = strawr::readHicChroms(hic); bare = sub('^chr', '', cl$name); sel = match(chrs, bare)
+        if (any(is.na(sel))) stop('chromosomes missing from ', hic)
+        nm = cl$name[sel]; len = as.numeric(cl$length[sel])
+        bins = data.table::rbindlist(lapply(seq_along(chrs), function(k){ s = seq(0, len[k] - 1, by = res); data.table(chr = as.character(chrs[k]), start = s + 1, end = pmin(s + res, len[k])) }))
+        bins[, id := .I]; off = bins[, .(o = id[1] - 1L), by = chr]; off = setNames(off$o, off$chr)
+        px = data.table::rbindlist(lapply(seq_along(chrs), function(a) data.table::rbindlist(lapply(a:length(chrs), function(b){
+            x = data.table::as.data.table(strawr::straw('NONE', hic, nm[a], nm[b], 'BP', as.integer(res)))
+            if (!nrow(x)) return(NULL)
+            # straw's x is the first chromosome in file order
+            swap = cl$index[sel[a]] > cl$index[sel[b]]  # cl is sorted by name; index is the file order
+            x[, .(i = off[[as.character(chrs[if (swap) b else a])]] + as.integer(x / res) + 1L,
+                  j = off[[as.character(chrs[if (swap) a else b])]] + as.integer(y / res) + 1L, v = counts)]
+        }))))
+    } else {
+        G = paste0('/resolutions/', as.integer(res)); on.exit(rhdf5::h5closeAll())
+        bins = data.table(chr = sub('^chr', '', as.character(rhdf5::h5read(hic, paste0(G, '/bins/chrom')))),
+                          start = as.vector(rhdf5::h5read(hic, paste0(G, '/bins/start'))) + 1, end = as.vector(rhdf5::h5read(hic, paste0(G, '/bins/end'))))
+        bins[, id := .I]
+        px = data.table(i = as.vector(rhdf5::h5read(hic, paste0(G, '/pixels/bin1_id'))) + 1L, j = as.vector(rhdf5::h5read(hic, paste0(G, '/pixels/bin2_id'))) + 1L,
+                        v = as.numeric(rhdf5::h5read(hic, paste0(G, '/pixels/count'))))
+        bins = bins[chr %in% as.character(chrs)]; px = px[i %in% bins$id & j %in% bins$id]
+    }
+    list(bins = bins, px = px[, .(i = pmin(i, j), j = pmax(i, j), v)])
+}
+
+# quiet regions of a graph (GRanges without chr prefix)
+.quiet_regions = function(gg, buf = 5e6, chrs = c(1:22, 'X')){
+    nochr = function(g) GenomicRanges::GRanges(sub('^chr', '', as.character(GenomicRanges::seqnames(g))), IRanges::ranges(g))
+    ngr = nochr(gg$nodes$gr); nd = gg$nodes$dt; ch = as.character(GenomicRanges::seqnames(ngr)); s = GenomicRanges::start(ngr); e = GenomicRanges::end(ngr)
+    pos = data.table(ch = character(), p = numeric())
+    ed = gg$edges$dt
+    k = if (nrow(ed)) which(ed$type == 'ALT' & ed$cn > 0) else integer()
+    if (length(k)){ b = nochr(unlist(gg$edges[k]$grl)); pos = data.table(ch = as.character(GenomicRanges::seqnames(b)), p = GenomicRanges::start(b)) }
+    if ('loose.cn.left' %in% names(nd)){ l = which(nd$loose.cn.left > 0); pos = rbind(pos, data.table(ch = ch[l], p = s[l])) }
+    if ('loose.cn.right' %in% names(nd)){ l = which(nd$loose.cn.right > 0); pos = rbind(pos, data.table(ch = ch[l], p = e[l])) }
+    bad = data.table(ch = pos$ch, s = pos$p - buf, e = pos$p + buf)
+    ext = data.table(ch, s, e)[, .(s = min(s), e = max(e)), by = ch]  # first / last buf of every chromosome
+    bad = rbind(bad, ext[, .(ch, s = s, e = pmin(e, s + buf - 1))], ext[, .(ch, s = pmax(s, e - buf + 1), e = e)])
+    GenomicRanges::setdiff(GenomicRanges::reduce(ngr[ch %in% as.character(chrs)]),
+                           GenomicRanges::reduce(GenomicRanges::GRanges(bad$ch, IRanges::IRanges(pmax(1, bad$s), bad$e))))
+}
+
+# observed side: quiet modal-CN bins q (id, chr, reg, cn, pos), cis pairs at 1-5 Mb, R and its parts
+.tr_observed = function(m, gg, mask, smax = 5, res = 1e6){
+    nochr = function(g) GenomicRanges::GRanges(sub('^chr', '', as.character(GenomicRanges::seqnames(g))), IRanges::ranges(g))
+    ngr = nochr(gg$nodes$gr); ncn = as.numeric(gg$nodes$dt$cn)
+    w = data.table(chr = as.character(GenomicRanges::seqnames(ngr)), cn = ncn, w = as.numeric(BiocGenerics::width(ngr)))[chr %in% c(1:22, 'X') & cn > 0, .(w = sum(w)), by = cn]
+    if (!nrow(w)) stop('no graph node with CN > 0 on chr1-22 + X')
+    mcn = w$cn[which.max(w$w)]
+    b = m$bins; bgr = GenomicRanges::GRanges(b$chr, IRanges::IRanges(b$start, b$end))
+    keep = kept_bins(bgr, mask); b = b[keep]; bgr = bgr[keep]
+    o = GenomicRanges::findOverlaps(bgr, .quiet_regions(gg), type = 'within')
+    b = b[S4Vectors::queryHits(o)][, reg := S4Vectors::subjectHits(o)]; bgr = bgr[S4Vectors::queryHits(o)]
+    q = data.table(id = integer(), chr = character(), reg = integer(), cn = numeric(), pos = numeric())
+    if (nrow(b)){
+        o = GenomicRanges::findOverlaps(bgr, ngr)
+        cr = data.table(k = S4Vectors::queryHits(o), cn = ncn[S4Vectors::subjectHits(o)])[, .(lo = min(cn), hi = max(cn)), by = k][!is.na(lo) & lo == hi & lo == mcn]
+        q = b[cr$k, .(id, chr, reg, cn = mcn, pos = start)][order(id)]
+    }
+    ch = q[, .(n = sum(cn)), by = chr]
+    px = merge(merge(m$px, q[, .(i = id, ci = chr)], by = 'i'), q[, .(j = id, cj = chr)], by = 'j')
+    ntp = (sum(ch$n)^2 - sum(ch$n^2)) / 2  # sum of CN_i CN_j over all quiet inter-chromosomal pairs
+    pr = data.table::rbindlist(lapply(seq_len(smax), function(s){
+        x = merge(q[, .(i = id, reg, pos, cn)], q[, .(j = id, reg, pos = pos - s * res)], by = c('reg', 'pos'))
+        x[, .(i = pmin(i, j), j = pmax(i, j), cn)] }))
+    cis = if (nrow(pr)) sum(merge(pr, m$px, by = c('i', 'j'))$v) / sum(pr$cn) else NA_real_
+    tau = px[ci != cj, sum(v)] / ntp
+    list(q = q, pr = pr, mcn = mcn, n_bins = nrow(q), n_chr = nrow(ch), n_trans_pairs = ntp, tau = tau, c1_5 = cis, R = tau / cis)
+}
+
+# simulated pieces of one random karyotype at trans ratio 1
+.tr_simulate = function(gw, obs, bins, pp.quiet, pp.all){
+    cm = conserve_model(); res = 1e6
+    bgr = GenomicRanges::GRanges(bins$chr, IRanges::IRanges(bins$start, bins$end))
+    binof = function(g){
+        o = GenomicRanges::findOverlaps(GenomicRanges::GRanges(sub('^chr', '', as.character(GenomicRanges::seqnames(g))), IRanges::ranges(g)), bgr, type = 'within')
+        id = rep(NA_integer_, length(g)); id[S4Vectors::queryHits(o)] = bins$id[S4Vectors::subjectHits(o)]; id }
+    sim = forward_simulate(gw, pix.size = res, depth = 1, prepped = pp.quiet, if.interchr = FALSE, alpha = NULL)
+    t2b = binof(sim$gr)
+    cis = data.table::as.data.table(sim$dat)[, .(i = t2b[i], j = t2b[j], v = value)][, .(v = sum(v)), by = .(i = pmin(i, j), j = pmax(i, j))]
+    tw = trans_weights(gw, pp.quiet$tiled.target, pp.quiet$widthdt)
+    tt = pp.quiet$tiled.target
+    q = merge(obs$q, data.table(id = binof(dt2gr(tt)), num = tw$B * tt$width * cm$D * tw$S, cw = tt$cn * tt$width)[, .(num = sum(num), cw = sum(cw)), by = id], by = 'id')
+    if (nrow(q) != nrow(obs$q) || anyNA(q$num) || any(q$cw <= 0) || !all(is.finite(cis$v))) stop('simulation of the quiet bins failed')
+    pr = merge(obs$pr, cis, by = c('i', 'j'), all.x = TRUE)[is.na(v), v := 0]
+    cc = setNames(q$chr, q$id)
+    nd = gw$graph$nodes$dt
+    G2D = cm$D * 2 * sum(cm$chrlen)
+    # lowest ratio at which every 1 Mb tile of the genome keeps a trans budget >= 1% of K: per copy-bp budget(a) = budget(1) + (a - 1) D 2G, K(a) = K + (a - 1) D 2G
+    ta = pp.all$tiled.target; b1 = trans_weights(gw, ta, pp.all$widthdt)
+    b1 = (b1$B * cm$D * b1$S / ta$cn)[ta$cn > 0]
+    list(q = q, pr = pr, leak = cis[cc[as.character(i)] != cc[as.character(j)], sum(v)], T = sum(as.numeric(nd$cn) * (nd$end - nd$start + 1), na.rm = TRUE) + 2 * tw$outside_bp,
+         Q1 = cm$D * tw$S^2, K1 = cm$K, G2D = G2D, min.ratio = (0.01 * (cm$K - G2D) + G2D - min(b1)) / (0.99 * G2D))
+}
+
+# model tau, cis per copy and leak share at trans ratio a and unit depth of a = 1 (depth1 = 1)
+.tr_eval = function(x, a, obs){
+    dK = (a - 1) * x$G2D
+    n = setNames(x$q$num + x$q$cw * dK, x$q$id); Q = x$Q1 + dK * x$T; ch = tapply(n, x$q$chr, sum)
+    trans = (sum(n)^2 - sum(ch^2)) / 2 / Q  # inter-chromosomal background over the quiet pairs
+    cis = sum(x$pr$v) + sum(n[as.character(x$pr$i)] * n[as.character(x$pr$j)]) / Q / 2
+    kr = x$K1 / (x$K1 + dK)
+    list(tau = kr * (0.5 * trans + x$leak) / obs$n_trans_pairs, c = kr * cis / sum(x$pr$cn), leak = x$leak / (0.5 * trans + x$leak))
+}
+
+# trans ratio of a library; never an error: list(trans.ratio, converged, reason, ...). depth1 = depth at trans ratio 1.
+.fit_trans_ratio = function(hic, gg, depth1, mask, seeds, n_min, bounds){
+    out = list(trans.ratio = 1, converged = FALSE, reason = '')
+    rs = get0('.Random.seed', .GlobalEnv)
+    on.exit(if (is.null(rs)) suppressWarnings(rm('.Random.seed', envir = .GlobalEnv)) else assign('.Random.seed', rs, .GlobalEnv))
+    f = tryCatch({
+        m = .read_1mb(hic)
+        obs = .tr_observed(m, gg, mask)
+        out[c('modal_cn', 'n_bins', 'R_obs')] = list(obs$mcn, obs$n_bins, obs$R)
+        if (obs$n_bins < n_min) stop('only ', obs$n_bins, ' quiet modal-CN bins (< ', n_min, ')')
+        if (obs$n_chr < 2) stop('quiet bins on fewer than 2 chromosomes')
+        if (!is.finite(obs$R) || obs$R <= 0) stop('observed trans:cis ratio is ', obs$R)
+        # bins in the graph's chromosome naming
+        pre = if (any(grepl('^chr', as.character(GenomicRanges::seqnames(gg$nodes$gr))))) 'chr' else ''
+        gr = function(d) GenomicRanges::reduce(GenomicRanges::GRanges(paste0(pre, d$chr), IRanges::IRanges(d$start, d$end)))
+        xs = lapply(seeds, function(s){
+            set.seed(s); gw = sample.gwalks(gg, N = 1, verbose = FALSE)[[1]]
+            if (is.null(out$pp)) out$pp <<- list(quiet = prep_for_sim(gw, gr(m$bins[id %in% obs$q$id]), 1e6), all = prep_for_sim(gw, gr(m$bins), 1e6))
+            .tr_simulate(gw, obs, m$bins, out$pp$quiet, out$pp$all)
+        })
+        # per seed: root between the karyotype's own lower bound (slightly above where its trans budgets turn negative) and bounds[2], else the bound
+        lower = pmax(bounds[1], vapply(xs, `[[`, 0, 'min.ratio'))
+        if (!all(is.finite(lower)) || any(lower >= bounds[2])) stop('no trans ratio without negative trans budgets')
+        root = function(x, lo){
+            g = function(la){ e = .tr_eval(x, exp(la), obs); log(e$tau / e$c) - log(obs$R) }
+            if (g(log(lo)) >= 0) return(lo)
+            if (g(log(bounds[2])) <= 0) return(bounds[2])
+            exp(stats::uniroot(g, log(c(lo, bounds[2])), tol = 1e-6)$root)
+        }
+        a = mapply(root, xs, lower); med = stats::median(a); k = which.min(abs(a - med)); x = xs[[k]]
+        if (!is.finite(med)) stop('the fit is not finite')
+        e = .tr_eval(x, med, obs); e1 = .tr_eval(x, 1, obs)
+        list(trans.ratio = med, converged = med > lower[k] * (1 + 1e-5) && med < bounds[2] * (1 - 1e-5), lower = lower, seed = k, per.seed = a, R_mod1 = e1$tau / e1$c,
+             cis_obs_mod = obs$c1_5 / (depth1 * e$c), trans_obs_mod = obs$tau / (depth1 * e$tau), leak = e$leak)
+    }, error = function(e) conditionMessage(e))
+    out$pp = NULL
+    if (is.character(f)){
+        out$reason = f
+        warning('trans ratio not fitted (', f, '): trans.ratio = 1', call. = FALSE)
+        return(out)
+    }
+    out[names(f)] = f
+    if (!out$converged){
+        out$reason = sprintf('no root between %.3g and %.3g: bound %.3g used', out$lower[out$seed], bounds[2], out$trans.ratio)
+        warning('trans ratio: ', out$reason, call. = FALSE)
+    }
+    if (any(c(out$cis_obs_mod, out$trans_obs_mod) < 0.8 | c(out$cis_obs_mod, out$trans_obs_mod) > 1.25))
+        warning(sprintf('quiet bins at the fitted trans ratio: cis obs / model %.2f, trans %.2f (a depth or CN problem, not a ratio problem)', out$cis_obs_mod, out$trans_obs_mod), call. = FALSE)
+    out
+}
+
+# Library parameters of the fixed trans fraction model (R/conserve.R; derivation ~/public_html/reports/balanced_trans_model, section 5):
+# alpha = trans fraction of all contacts, K = total contact ends (10 kb tiles, own tile left out), from a raw map and a genome graph.
+# Conservation runs over the whole genome; only pixels between kept 10 kb bins (less than half masked) are observed. With s = copy-bp / G, f =
+# cis of the copies relative to the genome mean, S = observed ends, T = ends between quiet bins of different chromosomes:
+#   (T / S) (alpha (1 - alpha) v_cis + [V0 - (1 - alpha) V1]^2) = D0 - 2 (1 - alpha) D1 + (1 - alpha)^2 D2 + alpha (1 - alpha) l,
+# larger root; K = S / v. f, l, v_cis, V1 come from one random karyotype (median over seeds). Only the shape of the kernel is used.
+
+# 10 kb bins of a map: chr (no prefix), start, end, keep (chr1-22 + X, < half masked)
+.map_bins = function(hic, mask, chrs, res = 1e4){
+    if (tools::file_ext(hic) == 'hic'){
+        cl = strawr::readHicChroms(hic); sel = match(chrs, sub('^chr', '', cl$name))
+        if (anyNA(sel)) stop('chromosomes missing from ', hic)
+        b = data.table::rbindlist(lapply(seq_along(chrs), function(k){ L = as.numeric(cl$length[sel[k]]); s = seq(0, L - 1, by = res); data.table(chr = chrs[k], start = s + 1, end = pmin(s + res, L)) }))
+    } else {
+        G = paste0('/resolutions/', as.integer(res)); on.exit(rhdf5::h5closeAll())
+        b = data.table(chr = sub('^chr', '', as.character(rhdf5::h5read(hic, paste0(G, '/bins/chrom')))),
+                       start = as.vector(rhdf5::h5read(hic, paste0(G, '/bins/start'))) + 1, end = as.vector(rhdf5::h5read(hic, paste0(G, '/bins/end'))))
+    }
+    mask = .read_mask(mask, .build_from_chr1(b[chr == '1', max(end)]))
+    gr = GenomicRanges::GRanges(b$chr, IRanges::IRanges(b$start, b$end))
+    o = suppressWarnings(GenomicRanges::findOverlaps(gr, mask))
+    mbp = tapply(BiocGenerics::width(GenomicRanges::pintersect(gr[S4Vectors::queryHits(o)], mask[S4Vectors::subjectHits(o)])), S4Vectors::queryHits(o), sum)
+    b[, `:=`(id = .I, masked = 0)][as.integer(names(mbp)), masked := as.numeric(mbp)]
+    b[, keep := chr %in% chrs & masked < (end - start + 1) / 2][, masked := NULL][]
+}
+
+# S, T (contact ends) of a map on 10 kb bins b (id, chr, keep, quiet)
+.map_ends = function(hic, b, chrs, res = 1e4, chunk = 5e7){
+    keep = b$keep; quiet = b$quiet; cid = match(b$chr, chrs); S = Tq = 0
+    add = function(i, j, v){
+        k = keep[i] & keep[j] & i != j; S <<- S + 2 * sum(v[k])
+        Tq <<- Tq + 2 * sum(v[k & quiet[i] & quiet[j] & cid[i] != cid[j]])
+    }
+    if (tools::file_ext(hic) == 'hic'){
+        cl = strawr::readHicChroms(hic); sel = match(chrs, sub('^chr', '', cl$name)); nm = cl$name[sel]
+        off = match(chrs, b$chr) - 1L
+        for (p in seq_along(chrs)) for (q in p:length(chrs)){
+            x = strawr::straw('NONE', hic, nm[p], nm[q], 'BP', as.integer(res))
+            if (!nrow(x)) next
+            swap = cl$index[sel[p]] > cl$index[sel[q]]  # straw's x is the first chromosome in file order (cl is sorted by name; index is the file order)
+            add(off[if (swap) q else p] + as.integer(x$x / res) + 1L, off[if (swap) p else q] + as.integer(x$y / res) + 1L, x$counts)
+        }
+    } else {
+        G = paste0('/resolutions/', as.integer(res), '/pixels'); on.exit(rhdf5::h5closeAll())
+        d = rhdf5::h5ls(hic); np = as.numeric(d$dim[d$group == G & d$name == 'count'])
+        for (s in seq(1, np, by = chunk)){
+            ix = list(seq(s, min(np, s + chunk - 1))); r = function(n) as.vector(rhdf5::h5read(hic, paste0(G, '/', n), index = ix))
+            add(r('bin1_id') + 1L, r('bin2_id') + 1L, as.numeric(r('count')))
+        }
+    }
+    list(S = S, T = Tq)
+}
+
+# per 10 kb bin: share of its cis (reference chromosome) whose partner bin is kept
+.visible_cis = function(b, res = 1e4){
+    ka = forward_kernel_args(0)
+    b[, {
+        n = .N; L = 2^ceiling(log2(2 * n)); w = rep(res, n)
+        cd = c(0, forward_pixel_cpp(w, w, res * seq_len(n), ka$z, ka$lmin, ka$slope, ka$maxval, ka$maxval_density, 0))
+        kk = numeric(L); kk[1:n] = cd[1:n]; kk[L - (1:(n - 1)) + 1] = cd[2:n]
+        cv = function(x) Re(stats::fft(stats::fft(kk) * stats::fft(c(x, rep(0, L - n))), inverse = TRUE))[1:n] / L
+        .(id = id, vr = cv(as.numeric(keep)) / cv(rep(1, n)))
+    }, by = chr]
+}
+
+# alpha from the pieces of one karyotype: both roots of the quadratic
+.alpha_root = function(t, p){
+    g = function(x) t * (x * (1 - x) * p$vcis + (p$V0 - (1 - x) * p$V1)^2) - (p$D0 - 2 * (1 - x) * p$D1 + (1 - x)^2 * p$D2 + x * (1 - x) * p$l)
+    C = g(0); A = (g(1) + g(-1)) / 2 - C; B = (g(1) - g(-1)) / 2; disc = B^2 - 4 * A * C
+    if (!is.finite(disc) || disc < 0) return(c(NA_real_, NA_real_))
+    sort((-B + c(-1, 1) * sqrt(disc)) / (2 * A))
+}
+.visible_share = function(al, p) (1 - al) * p$vcis + (p$V0 - (1 - al) * p$V1)^2 / al
+
+# pieces of one karyotype: tl = 1 Mb tiles (chr, start, end, s = copy-bp share of G, f, width), b = 10 kb bins; l = share of cis between quiet bins of different chromosomes
+.alpha_pieces = function(tl, b, l){
+    k = which(b$keep)
+    o = GenomicRanges::findOverlaps(GenomicRanges::GRanges(b$chr[k], IRanges::IRanges(b$start[k], b$end[k])), GenomicRanges::GRanges(tl$chr, IRanges::IRanges(tl$start, tl$end)))
+    i = k[S4Vectors::queryHits(o)]; j = S4Vectors::subjectHits(o)
+    e = data.table(c = b$chr[i], q = b$quiet[i], vr = b$vr[i], s = tl$s[j] * (pmin(b$end[i], tl$end[j]) - pmax(b$start[i], tl$start[j]) + 1) / tl$width[j], f = tl$f[j])
+    d = e[q == TRUE, .(a = sum(s), b = sum(s * f)), by = c]
+    list(V0 = e[, sum(s)], V1 = e[, sum(s * f)], vcis = e[, sum(s * f * vr)], D0 = sum(d$a)^2 - sum(d$a^2), D1 = sum(d$a) * sum(d$b) - sum(d$a * d$b),
+         D2 = sum(d$b)^2 - sum(d$b^2), l = l, fmax = tl[s > 0, max(f)])
+}
+
+# tiles of one random karyotype (gw) and its inter-chromosomal cis share between quiet bins
+.alpha_karyotype = function(gw, pp, ppq, qw, E){
+    x = .walk_cis(gw, pp$tiled.target, pp$widthdt); tt = pp$tiled.target; Fbar = x$cis / x$G + E
+    out = is.na(tt$node.id)  # outside the graph's nodes: 2 reference copies, as in G
+    if (any(out)){
+        x$cnw[out] = 2 * tt$width[out]
+        x$phi[out] = 2 * .conserve_refint(conserve_model(), tt$start[out] - 1, tt$end[out], .conserve_lengths(tt$seqnames[out], GenomeInfoDb::seqlengths(gw$graph$gr), tt$end[out]))
+    }
+    tl = tt[, .(chr = sub('^chr', '', as.character(seqnames)), start, end, width, s = x$cnw / x$G, f = ifelse(x$cnw > 0, (x$phi / x$cnw + E) / Fbar, 0))]
+    sim = forward_simulate(gw, depth = 2, prepped = ppq, if.interchr = FALSE, gm.out = FALSE, alpha = NULL)  # haploid depth 1: walk cis C
+    ch = sub('^chr', '', as.character(sim$gr$seqnames)); d = sim$dat[ch[i] != ch[j]]
+    list(tl = tl, G = x$G, l = 2 * sum(d$value * qw[d$i] * qw[d$j]) / (x$G * Fbar))
+}
+
+#' Trans fraction and depth of a library under the fixed trans fraction model
+#'
+#' @param hic .hic or .mcool path (raw counts; 10 kb resolution needed)
+#' @param gg gGraph with node CN (same build as hic); NULL: a diploid reference genome
+#' @param mask reference mask as estimate.depthratio()
+#' @param seeds one random karyotype per seed; alpha = the median of their fits
+#' @param n_min fewest Mb of quiet bins (kept, modal CN, > 5 Mb from any ALT junction, loose end or chromosome end) for a fit
+#' @param chrs chromosomes used
+#' @return list(alpha, depth (per copy-bp, GM12878 units: K / G = contact_ends_per_bp_1x x depth), K, G, v, converged, reason, S, T, modal_cn,
+#'   quiet_mb, per.seed = data.table of every fit). A failed fit gives alpha_gm12878 with a warning; K and depth then use it.
+#' @export
+estimate.alpha = function(hic, gg = NULL, mask = NULL, seeds = 42:44, n_min = 100, chrs = as.character(c(1:22, 'X'))){
+    rs = get0('.Random.seed', .GlobalEnv)
+    on.exit(if (is.null(rs)) suppressWarnings(rm('.Random.seed', envir = .GlobalEnv)) else assign('.Random.seed', rs, .GlobalEnv))
+    nochr = function(g) GenomicRanges::GRanges(sub('^chr', '', as.character(GenomicRanges::seqnames(g))), IRanges::ranges(g))
+    E = .conserve_adjacent(); m = conserve_model()
+    b = .map_bins(hic, mask, chrs); b[, vr := NA_real_]
+    z = .visible_cis(b[chr %in% chrs]); b[z$id, vr := z$vr]
+    bgr = GenomicRanges::GRanges(b$chr, IRanges::IRanges(b$start, b$end)); b[, quiet := FALSE]
+    if (is.null(gg)){
+        len = b[chr %in% chrs, .(L = max(end)), by = chr]
+        b[len, on = 'chr', quiet := keep & start > 5e6 & end <= i.L - 5e6]; mcn = 2
+    } else {
+        ngr = nochr(gg$nodes$gr); ncn = as.numeric(gg$nodes$dt$cn)
+        w = data.table(chr = as.character(GenomicRanges::seqnames(ngr)), cn = ncn, w = as.numeric(BiocGenerics::width(ngr)))[chr %in% chrs & cn > 0, .(w = sum(w)), by = cn]
+        if (!nrow(w)) stop('no graph node with CN > 0 on chr1-22 + X')
+        mcn = w$cn[which.max(w$w)]
+        qr = .quiet_regions(gg, chrs = chrs)
+        k = intersect(which(b$keep), S4Vectors::queryHits(GenomicRanges::findOverlaps(bgr, qr, type = 'within')))
+        o = GenomicRanges::findOverlaps(bgr[k], ngr)
+        u = data.table(k = S4Vectors::queryHits(o), cn = ncn[S4Vectors::subjectHits(o)])[, .(ok = all(cn == mcn)), by = k][ok %in% TRUE]
+        b[k[u$k], quiet := TRUE]
+    }
+    qmb = b[quiet == TRUE, sum(end - start + 1)] / 1e6
+    ends = .map_ends(hic, b, chrs)
+    kar = if (is.null(gg)){
+        tl = b[chr %in% chrs, .(start = min(start), end = max(end)), by = .(chr, k = (start - 1) %/% 1e6)]
+        L = b[chr %in% chrs, .(L = max(end)), by = chr]; tl[L, on = 'chr', L := i.L]; tl[, width := end - start + 1]
+        phi = .conserve_refint(m, tl$start - 1, tl$end, tl$L) + E * tl$width; G = 2 * sum(tl$width)
+        tl[, `:=`(s = 2 * width / G, f = phi / width / (sum(phi) / sum(width)))]
+        list(list(tl = tl, G = G, l = 0))
+    } else {
+        pre = if (any(grepl('^chr', as.character(GenomicRanges::seqnames(gg$nodes$gr))))) 'chr' else ''
+        gr = function(d) GenomicRanges::reduce(GenomicRanges::GRanges(paste0(pre, d$chr), IRanges::IRanges(d$start, d$end)))
+        pp = ppq = qw = NULL
+        lapply(seeds, function(s){
+            set.seed(s); gw = sample.gwalks(gg, N = 1, verbose = FALSE)[[1]]
+            if (is.null(pp)){
+                pp <<- prep_for_sim(gw, gr(b[chr %in% chrs]), 1e6)
+                qq = qr[S4Vectors::queryHits(GenomicRanges::findOverlaps(qr, ngr[ncn %in% mcn]))]
+                qq = GenomicRanges::intersect(GenomicRanges::reduce(qq), GenomicRanges::reduce(ngr[ncn %in% mcn]))
+                ppq <<- prep_for_sim(gw, GenomicRanges::GRanges(paste0(pre, as.character(GenomicRanges::seqnames(qq))), IRanges::ranges(qq)), 1e6)
+                tq = ppq$tiled.target; h = GenomicRanges::findOverlaps(GenomicRanges::GRanges(sub('^chr', '', as.character(tq$seqnames)), IRanges::IRanges(tq$start, tq$end)), bgr[b$quiet])
+                cv = tapply(BiocGenerics::width(GenomicRanges::pintersect(GenomicRanges::GRanges(sub('^chr', '', as.character(tq$seqnames)), IRanges::IRanges(tq$start, tq$end))[S4Vectors::queryHits(h)], bgr[b$quiet][S4Vectors::subjectHits(h)])), S4Vectors::queryHits(h), sum)
+                qw <<- numeric(nrow(tq)); qw[as.integer(names(cv))] <<- as.numeric(cv); qw <<- qw / tq$width  # quiet kept share of each tile
+            }
+            .alpha_karyotype(gw, pp, ppq, qw, E)
+        })
+    }
+    per = data.table::rbindlist(lapply(seq_along(kar), function(k){
+        p = .alpha_pieces(kar[[k]]$tl, b, kar[[k]]$l); a = .alpha_root(ends$T / ends$S, p)[2]
+        data.table(seed = if (is.null(gg)) NA_integer_ else seeds[k], alpha = a, v = .visible_share(a, p), v_gm = .visible_share(alpha_gm12878, p), G = kar[[k]]$G, l = p$l, vcis = p$vcis,
+                   b_quiet = (1 - (1 - a) * p$D1 / p$D0) / a, b_min = (1 - (1 - a) * p$fmax) / a)
+    }))
+    reason = if (qmb < n_min) sprintf('only %.0f Mb of quiet modal-CN bins (< %g)', qmb, n_min) else if (!is.finite(ends$T / ends$S) || ends$T <= 0) 'no contacts between quiet bins' else
+             if (!any(is.finite(per$alpha) & per$alpha > 0 & per$alpha < 1)) 'no solution in (0, 1)' else ''
+    if (nzchar(reason)){
+        warning('trans fraction not fitted (', reason, '): alpha = ', alpha_gm12878, call. = FALSE)
+        alpha = alpha_gm12878; v = stats::median(per$v_gm)
+    } else { ok = is.finite(per$alpha) & per$alpha > 0 & per$alpha < 1; alpha = stats::median(per$alpha[ok]); v = stats::median(per$v[ok]) }
+    K = ends$S / v; G = per$G[1]
+    list(alpha = alpha, depth = K / G / contact_ends_per_bp_1x, K = K, G = G, v = v, converged = !nzchar(reason), reason = reason, S = ends$S, T = ends$T, modal_cn = mcn, quiet_mb = qmb, per.seed = per[, v_gm := NULL][])
 }

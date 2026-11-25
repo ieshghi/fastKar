@@ -7,7 +7,7 @@ kinf_toy = function(name = 'toy_repdup', k = 1, depth = 10, pix = 1e5, sim_pix =
     if (is.null(pix)) pix = sim_pix = max(5e3, round(sum(width(fx$ft)) / 60 / 1e3) * 1e3)
     truth = fx$gw[[k]]
     set.seed(seed)
-    gm = make_noisymap(forward_simulate(truth, target_region = fx$ft, depth = depth, pix.size = sim_pix), 2)[[1]]
+    gm = make_noisymap(forward_simulate(truth, target_region = fx$ft, depth = depth, pix.size = sim_pix, alpha = NULL), 2)[[1]]
     list(gg = fx$gg, ft = fx$ft, truth = truth, gm = gm, depth = depth, pix = pix)
 }
 

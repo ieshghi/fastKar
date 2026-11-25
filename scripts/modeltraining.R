@@ -163,7 +163,7 @@ theta_px = function(rr, frac){
 		obs = x[, .(obs = sum(counts)), by = .(i = as.integer(x/fine) %/% f + 1L, j = as.integer(y/fine) %/% f + 1L)]
 		ta = cb[seqnames == A]; tb = cb[seqnames == B]
 		if (A == B){
-			sim = simulate_diploid_map(ta[, .(seqnames, start, end, width = w)], depth = depth/2, gm.out = FALSE)$dat
+			sim = simulate_diploid_map(ta[, .(seqnames, start, end, width = w)], depth = depth/2, gm.out = FALSE, alpha = NULL)$dat
 			m = sim[i < j, .(i, j, mu = value * ta$frac[i] * ta$frac[j])]
 		} else {
 			Ba = reference_trans_weights(ta[, .(seqnames, start, end, width = w)]); Bb = reference_trans_weights(tb[, .(seqnames, start, end, width = w)])

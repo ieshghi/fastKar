@@ -119,7 +119,7 @@ prep_data_for_py <- function(gg,gm,depth,purity=1,pix.size=1e5,target_region=NUL
   # (its tiles = the bins cut at pix.size and node boundaries = tiled_target.csv; on allelic graphs one tile per h1/h2 node,
   # both counted), then summed into the data bins: truth_expected.csv i,j index bins.csv rows
   if (!is.null(truth) && !is.null(write.to.folder)){
-    truth_sim = forward_simulate(truth,target_region=bins,pix.size=pix.size,depth=depth,purity=purity,trans.ratio=trans.ratio)
+    truth_sim = forward_simulate(truth,target_region=bins,pix.size=pix.size,depth=depth,purity=purity,trans.ratio=trans.ratio,alpha=NULL)  # kinf's model (previous model) until kinf is ported
     # summed into the data bins (tiles nest in bins, so the rebin is an exact sum): i, j index bins.csv rows
     truth_sim = rebin_matrix(truth_sim,bins)
     write.csv(truth_sim$dat[,.(i,j,value)],paste0(write.to.folder,'truth_expected.csv'),row.names=FALSE)
@@ -128,7 +128,8 @@ prep_data_for_py <- function(gg,gm,depth,purity=1,pix.size=1e5,target_region=NUL
   return(data.out)
 }
 
-bestfit_search = function(graph,hic,nsample,depth,pix.size=NULL,target_region=NULL,topk=1,mc.cores=1,keep.circular=T,purity=1,verbose=F,rescale=F,if.diag=FALSE,mask=NULL,trans.ratio=1){
+bestfit_search = function(graph,hic,nsample,depth,pix.size=NULL,target_region=NULL,topk=1,mc.cores=1,keep.circular=T,purity=1,verbose=F,rescale=F,if.diag=FALSE,mask=NULL,trans.ratio=1,alpha=getOption('fastKar.alpha',alpha_gm12878)){
+	alpha = .resolve_alpha(alpha, missing(alpha), trans.ratio, getOption('fastKar.conserve',TRUE))
 	# pixels with a bin at least half in the reference mask are not scored nor counted in the rescale (2026-11-18, user: structures
 	# near masked regions cannot be resolved anyway). mask = NULL: shipped mask of the graph's build; FALSE: score every bin.
 	keep = .scoring_keep(hic$gr,mask,graph)
@@ -155,10 +156,19 @@ bestfit_search = function(graph,hic,nsample,depth,pix.size=NULL,target_region=NU
 			prepped = prep_for_sim(gw[[1]],sim_region,pix.size)
 		}
 	}
+	# karyotypes with negative trans contacts at this trans fraction are dropped (NULL)
+	simulate = function(w) tryCatch(forward_simulate(w,target_region=sim_region,pix.size=pix.size,depth=depth,purity=purity,prepped=prepped,trans.ratio=trans.ratio,alpha=alpha),
+		negative_trans = function(e) NULL)
 	if (verbose==F){
-		sims = mclapply(gw,function(w){forward_simulate(w,target_region=sim_region,pix.size=pix.size,depth=depth,purity=purity,prepped=prepped,trans.ratio=trans.ratio)},mc.cores=mc.cores)
+		sims = mclapply(gw,simulate,mc.cores=mc.cores)
 	}else{
-		sims = pbmclapply(gw,function(w){forward_simulate(w,target_region=sim_region,pix.size=pix.size,depth=depth,purity=purity,prepped=prepped,trans.ratio=trans.ratio)},mc.cores=mc.cores)
+		sims = pbmclapply(gw,simulate,mc.cores=mc.cores)
+	}
+	bad = vapply(sims,is.null,logical(1))
+	if (any(bad)){
+		if (all(bad)) stop('every sampled karyotype has negative trans contacts at alpha = ',signif(alpha,3))
+		warning(sum(bad),' of ',length(gw),' sampled karyotypes dropped: negative trans contacts at alpha = ',signif(alpha,3),call.=FALSE)
+		gw = gw[!bad]; sims = sims[!bad]
 	}
 	# The genome-wide depth estimate can be off locally, so rescale all candidates by one shared factor
 	# to the observed total. Use the median candidate total so that no single sample sets it.

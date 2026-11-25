@@ -73,7 +73,7 @@ test_that('allelic graphs (nodes sharing coordinates): one tile per locus carryi
     gg$edges$mark(cn = tabulate(eid, nbins = length(gg$edges)))
     gg$nodes$mark(cn = tabulate(abs(unlist(kk$snode.id[idx])), nbins = length(gg$nodes)))
     truth = gW(graph = gg, snode.id = kk$snode.id[idx], circular = kk$circular[idx])
-    gm = forward_simulate(truth, target_region = fx$ft, depth = 10, pix.size = 1e5)
+    gm = forward_simulate(truth, target_region = fx$ft, depth = 10, pix.size = 1e5, alpha = NULL)
     d = tempfile('kinf_allelic_'); dir.create(d)
     out = prep_data_for_py(gg = gg, gm = gm, depth = 10, pix.size = 1e5, target_region = fx$ft,
                            write.to.folder = paste0(d, '/'), truth = truth)
