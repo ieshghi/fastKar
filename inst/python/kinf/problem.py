@@ -470,10 +470,10 @@ def diag_contacts(widthprod, K=None):
     return jnp.exp(K['diag_a'] + K['diag_b'] * jnp.log(widthprod))
 
 def pair_contacts(d, wa, wb, C=None, dcut=1e10, dfloor=1e-3, K=None):
-    """pixel_contacts(d, wa, wb, C), times the smooth gate 1/(1+(d/dcut)^4) that removes pairs on different walks"""
+    """pixel_contacts(d, wa, wb, C); 0 for pairs on different walks (d = bigdist > dcut). Hard cut: the smooth gate 1 / (1 + (d / dcut)^4)
+    used before 2026-11-24 lowered cis at 268 Mb by 5e-7 against R"""
     d = jnp.maximum(d, dfloor)
-    gate = 1.0 / (1.0 + (d / dcut) ** 4)
-    return pixel_contacts(d, wa, wb, C, K) * gate
+    return jnp.where(d < dcut, pixel_contacts(d, wa, wb, C, K), 0.0)
 
 def contact_matrix(D, w, dcut=1e10, K=None, C=None):
     """per tile-copy pair contacts M[u,v] (symmetric, no mult/depth). D: (ntc,ntc) distances in bp, w: (ntc,) widths,
