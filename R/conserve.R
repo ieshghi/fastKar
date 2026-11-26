@@ -586,10 +586,11 @@ estimate.depthratio = function(hic, gg = NULL, mask = NULL, ploidy = 2, purity =
 #' @param seeds one random karyotype per seed; alpha = the median of their fits
 #' @param n_min fewest Mb of quiet bins (kept, modal CN, > 5 Mb from any ALT junction, loose end or chromosome end) for a fit
 #' @param chrs chromosomes used
+#' @param alpha a given trans fraction: only the depth is estimated (at that alpha)
 #' @return list(alpha, depth (per copy-bp, GM12878 units: K / G = contact_ends_per_bp_1x x depth), K, G, v, converged, reason, S, T, modal_cn,
 #'   quiet_mb, per.seed = data.table of every fit). A failed fit gives alpha_gm12878 with a warning; K and depth then use it.
 #' @export
-estimate.alpha = function(hic, gg = NULL, mask = NULL, seeds = 42:44, n_min = 100, chrs = as.character(c(1:22, 'X'))){
+estimate.alpha = function(hic, gg = NULL, mask = NULL, seeds = 42:44, n_min = 100, chrs = as.character(c(1:22, 'X')), alpha = NULL){
     rs = get0('.Random.seed', .GlobalEnv)
     on.exit(if (is.null(rs)) suppressWarnings(rm('.Random.seed', envir = .GlobalEnv)) else assign('.Random.seed', rs, .GlobalEnv))
     nochr = function(g) GenomicRanges::GRanges(sub('^chr', '', as.character(GenomicRanges::seqnames(g))), IRanges::ranges(g))
@@ -644,6 +645,11 @@ estimate.alpha = function(hic, gg = NULL, mask = NULL, seeds = 42:44, n_min = 10
     }))
     reason = if (qmb < n_min) sprintf('only %.0f Mb of quiet modal-CN bins (< %g)', qmb, n_min) else if (!is.finite(ends$T / ends$S) || ends$T <= 0) 'no contacts between quiet bins' else
              if (!any(is.finite(per$alpha) & per$alpha > 0 & per$alpha < 1)) 'no solution in (0, 1)' else ''
+    if (!is.null(alpha)){
+        v = stats::median(vapply(seq_along(kar), function(k) .visible_share(alpha, .alpha_pieces(kar[[k]]$tl, b, kar[[k]]$l)), 0)); reason = 'alpha given'
+        K = ends$S / v; G = per$G[1]
+        return(list(alpha = alpha, depth = K / G / contact_ends_per_bp_1x, K = K, G = G, v = v, converged = FALSE, reason = reason, S = ends$S, T = ends$T, modal_cn = mcn, quiet_mb = qmb, per.seed = per[, v_gm := NULL][]))
+    }
     if (nzchar(reason)){
         warning('trans fraction not fitted (', reason, '): alpha = ', alpha_gm12878, call. = FALSE)
         alpha = alpha_gm12878; v = stats::median(per$v_gm)

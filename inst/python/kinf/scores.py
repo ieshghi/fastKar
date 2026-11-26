@@ -92,9 +92,9 @@ def ecdna_score(g, hic, roles, conserve=True):
     import problem as pr
     T, MA, MG, EA, EG = _ecdna_parts(roles)
     T, MA, MG, EA, EG = jnp.asarray(T), jnp.asarray(MA), jnp.asarray(MG), jnp.asarray(EA), jnp.asarray(EG)
-    base = pr.nll_term(g, hic, conserve=conserve); hd = 0.5 * hic.depth
+    base = pr.nll_term(g, hic, conserve=conserve)
     def score(mu, kar):
-        M = mu + hd * pr.trans_bins(hic, *pr.conserve_trans(hic, kar)) if conserve else mu
+        M = pr.full_bins(hic, mu, kar) if conserve else mu
         return jnp.median(_ecdna_r(M, T, MA, MG, EA, EG, jnp)[0])
     def init(kar):
         aux = base.init(kar); return aux[0], aux[1], score(aux[0], kar)
@@ -122,14 +122,14 @@ def ecdna_score_noisy(g, hic, roles, theta=2.0, conserve=True, seed=0):
     import problem as pr
     T, MA, MG, EA, EG = _ecdna_parts(roles)
     T, MA, MG, EA, EG = jnp.asarray(T), jnp.asarray(MA), jnp.asarray(MG), jnp.asarray(EA), jnp.asarray(EG)
-    base = pr.nll_term(g, hic, conserve=conserve); hd = 0.5 * hic.depth
+    base = pr.nll_term(g, hic, conserve=conserve)
     def nbsum(key, M, W):  # NB draw moment-matched to sum over rows (weights W in {0, 1}) of independent NB(theta, M) pixels, per tile
         mu = (M * W).sum(0); s2 = (M ** 2 * W).sum(0)
         size = jnp.where(s2 > 0, theta * mu ** 2 / jnp.where(s2 > 0, s2, 1.0), 1.0)
         k1, k2 = jax.random.split(key)
         return jax.random.poisson(k2, jax.random.gamma(k1, size) * mu / size).astype(float)
     def draw(mu_cis, kar, key):
-        M = (mu_cis + hd * pr.trans_bins(hic, *pr.conserve_trans(hic, kar)) if conserve else mu_cis)[:, T]
+        M = (pr.full_bins(hic, mu_cis, kar) if conserve else mu_cis)[:, T]
         ka, kg = jax.random.split(key)
         OA = nbsum(ka, M, MA); OG = nbsum(kg, M, MG)
         r = jnp.log2((OA / EA) / (OG / EG))
@@ -151,14 +151,14 @@ def ecdna_score_expected(g, hic, roles, theta=2.0, conserve=True, n=64, seed=0):
     import problem as pr
     T, MA, MG, EA, EG = _ecdna_parts(roles)
     T, MA, MG, EA, EG = jnp.asarray(T), jnp.asarray(MA), jnp.asarray(MG), jnp.asarray(EA), jnp.asarray(EG)
-    base = pr.nll_term(g, hic, conserve=conserve); hd = 0.5 * hic.depth
+    base = pr.nll_term(g, hic, conserve=conserve)
     keys = jax.random.split(jax.random.PRNGKey(seed), n)
     def nbsum(key, mu, s2):
         size = jnp.where(s2 > 0, theta * mu ** 2 / jnp.where(s2 > 0, s2, 1.0), 1.0)
         k1, k2 = jax.random.split(key)
         return jax.random.poisson(k2, jax.random.gamma(k1, size) * mu / size).astype(float)
     def score(mu_cis, kar):
-        M = (mu_cis + hd * pr.trans_bins(hic, *pr.conserve_trans(hic, kar)) if conserve else mu_cis)[:, T]
+        M = (pr.full_bins(hic, mu_cis, kar) if conserve else mu_cis)[:, T]
         muA, s2A = (M * MA).sum(0), (M ** 2 * MA).sum(0); muG, s2G = (M * MG).sum(0), (M ** 2 * MG).sum(0)
         def one(key):
             ka, kg = jax.random.split(key); OA = nbsum(ka, muA, s2A); OG = nbsum(kg, muG, s2G)
@@ -188,7 +188,7 @@ def amp_trans_nll(g, hic, roles, theta=2.0, caps=(256, 1024, 4096), chunk=256):
     lax.switch; rows in chunks to bound memory); the trans part is rebuilt every move. Bins with bin_keep False are dropped.
     +inf if any tiled bin's trans budget is negative (negative trans counts; only A x B is computed, so the budgets stand for the map)."""
     import problem as pr
-    K = pr.get_constants(); hd = 0.5 * hic.depth
+    K = pr.get_constants(); am = getattr(hic, 'model', 'ratio') == 'alpha'
     keep = np.asarray(hic.bin_keep, bool)
     Ab = np.nonzero(roles['A'] & keep)[0]; Bb = np.nonzero(roles['B'] & keep)[0]
     assert len(Ab) and len(Bb) and not np.intersect1d(Ab, Bb).size
@@ -216,9 +216,10 @@ def amp_trans_nll(g, hic, roles, theta=2.0, caps=(256, 1024, 4096), chunk=256):
             return M + jax.ops.segment_sum(R, rA[s], num_segments=kA), None
         return jax.lax.scan(body, jnp.zeros((kA, kB)), (sA, vA))[0]
     def nll(cis, kar):
-        num, Q = pr.conserve_trans(hic, kar, K); nb = jax.ops.segment_sum(num, bot, num_segments=hic.nbin)
-        mu = hd * (cis + nb[Aj][:, None] * nb[Bj][None, :] / Q)
-        return jnp.where(jnp.any(nb < 0), jnp.inf, -jnp.sum(W * pr.nb_logpmf(Xj, mu, theta)))
+        num, Q, s = pr.trans_model(hic, kar, K); nb = jax.ops.segment_sum(num, bot, num_segments=hic.nbin)
+        mu = s * (cis + nb[Aj][:, None] * nb[Bj][None, :] / Q)
+        bad = jnp.isnan(s) if am else jnp.any(nb < 0)  # model alpha: fastKar's rule (any tile); ratio: any tiled bin's budget
+        return jnp.where(bad, jnp.inf, -jnp.sum(W * pr.nb_logpmf(Xj, mu, theta)))
     cps = [(min(c, nA), min(c, nB)) for c in caps if c < max(nA, nB)] + [(nA, nB)]
     lA, lB = jnp.asarray([c[0] for c in cps]), jnp.asarray([c[1] for c in cps])
     def branch(ca, cb):
@@ -266,10 +267,11 @@ def trans_excess_nll(g, hic, roles, tile, obs, theta=2.0, caps=(256, 1024, 4096)
             return S + jax.ops.segment_sum(C.sum(1), rB[t], num_segments=kB), None
         return jax.lax.scan(body, jnp.zeros(kB), (sI, vI))[0]
     def value(cis, S, kar):
-        num, Q = pr.conserve_trans(hic, kar, K); nb = jax.ops.segment_sum(num, bot, num_segments=hic.nbin); n = nb[Bj]
+        num, Q, s = pr.trans_model(hic, kar, K); nb = jax.ops.segment_sum(num, bot, num_segments=hic.nbin); n = nb[Bj]
         d = n.sum() - jax.ops.segment_sum(n, cBbj, num_segments=nchr)[cBbj]
         R = ((cis[0] + nb[tile] * n / Q) / wa) / ((S + n * d / Q) / Wh); mu = E * R[iG]
-        return jnp.where(jnp.any(nb < 0), jnp.inf, -jnp.sum(pr.nb_logpmf(x, mu, theta)))
+        bad = jnp.isnan(s) if hic.model == 'alpha' else jnp.any(nb < 0)  # the scale s cancels in R_g
+        return jnp.where(bad, jnp.inf, -jnp.sum(pr.nb_logpmf(x, mu, theta)))
     cps = [c for c in sorted(caps) if c < nB] + [nB]; lc = jnp.asarray(cps)
     def branch(c):
         def f(a):

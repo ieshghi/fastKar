@@ -23,27 +23,35 @@
 #'   noiseless forward_simulate() map on the export's tiles, summed into the data bins; i, j index rows of bins.csv).
 #'   gm_dat.csv holds the observed counts on the data bins (i, j index bins.csv rows); tiled_target.csv has each
 #'   tile's bin.id.
-#' @param trans.ratio library trans ratio (as forward_simulate(); fitted by estimate.depthratio() together with depth)
+#' @param trans.ratio library trans ratio (previous model; as forward_simulate(); fitted by estimate.depthratio() together with depth)
+#' @param alpha trans fraction (fixed trans fraction model; as forward_simulate(), default option fastKar.alpha, else 0.325); NULL / FALSE or trans.ratio != 1: previous model. Recorded in conserve.csv (column model).
 #' @return named list of the exported tables (conserve.csv: Q_out of conserve_outside(), trans_ratio and K of conserve_model(trans.ratio), used by kinf).
-prep_data_for_py <- function(gg,gm,depth,purity=1,pix.size=1e5,target_region=NULL,write.to.folder=NULL,truth=NULL,mask=NULL,trans.ratio=1){ 
+prep_data_for_py <- function(gg,gm,depth,purity=1,pix.size=1e5,target_region=NULL,write.to.folder=NULL,truth=NULL,mask=NULL,trans.ratio=1,alpha=getOption('fastKar.alpha',alpha_gm12878)){ 
+  alpha = .resolve_alpha(alpha, missing(alpha), trans.ratio, getOption('fastKar.conserve',TRUE))
   if (is.null(target_region)){
     target_region = gg$footprint
   }
   #pull data from graph
   nodesdt = gg$nodes$dt[,.(start,end,seqnames,snode.id,cn)]
   nodesgr = gg$nodes$gr
-  edgesdt = gg$edges$dt[,.(cn,n1,n2,n1.side,n2.side,type)]
+  # a graph with no junctions (e.g. diploid, one node per chromosome) has an edge table without cn / type columns
+  if (length(gg$edges) == 0){
+    edgesdt = data.table(cn=integer(0),n1=integer(0),n2=integer(0),n1.side=integer(0),n2.side=integer(0),type=character(0))
+  } else {
+    if (!('cn' %in% names(gg$edges$dt))){stop('prep_data_for_py: graph edges have no cn')}
+    edgesdt = gg$edges$dt[,.(cn,n1,n2,n1.side,n2.side,type)]
+  }
 
   #every node of the graph is wired (walks through nodes outside the target set the distances between target tiles), but only the target is tiled and scored
   targetnodes = gr2dt(nodesgr)
 
   #split nodes in half: our model of walks on the genome graph requires that we optimize over all possible wirings of left-junctions to right-junctions at a given node. To this end we consider the left- and right- halves of a node as distinct.
-  nodesdt.split = targetnodes[rep(1:.N,each=2)][,side:=ifelse(mod(.I,2)==1,'left','right')][,.(start,end,seqnames,node.id,cn,side)][,width:=ifelse(side=='left',floor((end-start+1)/2),ceil((end-start+1)/2))]
+  nodesdt.split = targetnodes[rep(seq_len(.N),each=2)][,side:=ifelse(mod(.I,2)==1,'left','right')][,.(start,end,seqnames,node.id,cn,side)][,width:=ifelse(side=='left',floor((end-start+1)/2),ceil((end-start+1)/2))]
   nodesdt.split[side=='left',end:=start+width-1]
   nodesdt.split[side=='right',start:=end-width+1]
 
   #now we consider each copy of each half-node as unique, and give it a unique ID. This is so we can keep track of junction mappings
-  dedup.nodes = nodesdt.split[rep(1:.N,cn)][,.(start,end,seqnames,node_id = node.id,side)][,unique.id:=.I]
+  dedup.nodes = nodesdt.split[rep(seq_len(.N),cn)][,.(start,end,seqnames,node_id = node.id,side)][,unique.id:=.I]
 
   #Now we have to tile the target region which we are going to simulate and fit to data, making sure our tiles match up with edges of nodes
 
@@ -81,7 +89,7 @@ prep_data_for_py <- function(gg,gm,depth,purity=1,pix.size=1e5,target_region=NUL
   dedup.tiles = dedup.tiles[order(tile.id,unique.id),.(width,unique.id,tile.id,leftdist,rightdist)]
 
   # now we actually set up the machinery for permutations at a given node. keep track of every unique junction
-  dedup.edges = edgesdt[rep(1:.N,cn)][,cn:=NULL][,edge_id:=.I]
+  dedup.edges = edgesdt[rep(seq_len(.N),cn)][,cn:=NULL][,edge_id:=.I]
   edges_long = data.table::melt(dedup.edges,
                      id.vars = c("edge_id", "type"),
                      measure.vars = list(c("n1", "n2"), c("n1.side", "n2.side")),
@@ -93,8 +101,12 @@ prep_data_for_py <- function(gg,gm,depth,purity=1,pix.size=1e5,target_region=NUL
                       dedup.nodes[, .(node_id, side, occ, unique.id)],
                       by = c("node_id", "side", "occ"),
                       all.x = TRUE)
-  edges_unique = dcast(edges_long, edge_id + type ~ role, value.var = "unique.id")
-  setnames(edges_unique, c("1", "2"), c("unique.id.n1", "unique.id.n2"))
+  if (nrow(edges_long) == 0){  # no junctions: dcast cannot cast an empty table
+    edges_unique = data.table(edge_id=integer(0),type=character(0),unique.id.n1=integer(0),unique.id.n2=integer(0))
+  } else {
+    edges_unique = dcast(edges_long, edge_id + type ~ role, value.var = "unique.id")
+    setnames(edges_unique, c("1", "2"), c("unique.id.n1", "unique.id.n2"))
+  }
 
   # two data tables. External edges are fixed junctions connecting two nodes, while internal edges are the edges connecting the two halves of a given node, which we can optimize over by permuting them appropriately
   external_edges = merge.data.table(dedup.edges, edges_unique, by = c("edge_id", "type"))[,.(edge_id,n1 = unique.id.n1, n2 = unique.id.n2)]
@@ -108,7 +120,7 @@ prep_data_for_py <- function(gg,gm,depth,purity=1,pix.size=1e5,target_region=NUL
   
   # put in a named list and write to files for Python to read
   data.out = list(tiled_target = gr2dt(tiled.target),dedup_tiles = dedup.tiles, nodes = dedup.nodes, internal_edges = internal_edges, external_edges = external_edges,bins = gr2dt(bins),gm_dat = gm_rebin$dat,depth=depth,purity=purity,
-                  conserve = data.table(Q_out = conserve_outside(gg,trans.ratio)$Q_out,trans_ratio = trans.ratio,K = conserve_model(trans.ratio)$K))  # genome outside the graph's nodes, for kinf's conserved trans term
+                  conserve = .kinf_conserve_table(gg,trans.ratio,alpha))  # genome outside the graph's nodes, for kinf's conserved trans term
   if (!is.null(write.to.folder)){
     lapply(1:length(data.out),function(i){
       thisname = names(data.out)[i]
@@ -119,11 +131,13 @@ prep_data_for_py <- function(gg,gm,depth,purity=1,pix.size=1e5,target_region=NUL
   # (its tiles = the bins cut at pix.size and node boundaries = tiled_target.csv; on allelic graphs one tile per h1/h2 node,
   # both counted), then summed into the data bins: truth_expected.csv i,j index bins.csv rows
   if (!is.null(truth) && !is.null(write.to.folder)){
-    truth_sim = forward_simulate(truth,target_region=bins,pix.size=pix.size,depth=depth,purity=purity,trans.ratio=trans.ratio,alpha=NULL)  # kinf's model (previous model) until kinf is ported
+    truth_sim = forward_simulate(truth,target_region=bins,pix.size=pix.size,depth=depth,purity=purity,trans.ratio=trans.ratio,alpha=if (is.null(alpha)) FALSE else alpha)
     # summed into the data bins (tiles nest in bins, so the rebin is an exact sum): i, j index bins.csv rows
     truth_sim = rebin_matrix(truth_sim,bins)
     write.csv(truth_sim$dat[,.(i,j,value)],paste0(write.to.folder,'truth_expected.csv'),row.names=FALSE)
-    writeLines(jsonlite::toJSON(list(snode.ids = lapply(truth$snode.id,function(x){as.integer(x)}), circular = as.logical(truth$circular)),auto_unbox=FALSE),paste0(write.to.folder,'truth_gwalks.json'))
+    # kinf counts walk copies one entry each: a walk with cn k is written k times
+    tidx = rep(seq_along(truth), if (is.null(truth$dt$cn)) 1 else truth$dt$cn)
+    writeLines(jsonlite::toJSON(list(snode.ids = lapply(truth$snode.id[tidx],function(x){as.integer(x)}), circular = as.logical(truth$circular[tidx])),auto_unbox=FALSE),paste0(write.to.folder,'truth_gwalks.json'))
   }
   return(data.out)
 }
@@ -199,4 +213,13 @@ sim_depth_ratio = function(hic,sims,mc.cores=1,if.diag=FALSE,keep=NULL){
 	obs_total = tot(rebin_matrix(hic,hic$gr)$dat)
 	sim_totals = unlist(mclapply(sims,function(s){tot(rebin_matrix(s,hic$gr)$dat)},mc.cores=mc.cores))
 	obs_total/median(sim_totals)
+}
+
+# conserve.csv of a kinf export. model 'ratio' (previous): Q_out, trans_ratio, K. model 'alpha': alpha, and the 2 reference copies of the genome outside
+# the graph's nodes as cis_out (their cis contacts >= 10 kb) and G_out (their copy-bp)
+.kinf_conserve_table = function(gg, trans.ratio = 1, alpha = NULL){
+  o = conserve_outside(gg, trans.ratio)
+  if (is.null(alpha)) return(data.table(model = 'ratio', Q_out = o$Q_out, trans_ratio = trans.ratio, K = conserve_model(trans.ratio)$K))
+  m = conserve_model()
+  data.table(model = 'alpha', Q_out = NA_real_, trans_ratio = 1, K = NA_real_, alpha = alpha, cis_out = 2 * o$outside_bp * m$K - conserve_outside(gg)$Q_out, G_out = 2 * o$outside_bp)
 }

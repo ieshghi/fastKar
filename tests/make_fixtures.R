@@ -41,7 +41,8 @@ tiles = gr.tile(parse.gr('1:1-2e6'), 2e5)
 segs = gG(nodes = tiles)$gr[, c()]
 gw = gW(grl = GRangesList(segs[3:6], segs[1:10]), circular = c(TRUE, FALSE))
 gw$set(cn = c(1, 2))
-gw$nodes$mark(cn = ifelse(gw$nodes$dt$node.id %in% 3:6, 3, 2))
+gw$graph$nodes$mark(cn = tabulate(unlist(lapply(seq_along(gw), function(i) rep(abs(gw[i]$snode.id[[1]]), gw$dt$cn[i]))), nbins = length(gw$graph$nodes)))  # ecDNA nodes are their own (allelic) nodes: CN 1 there, 2 on the linear walk
+gw$graph$edges$mark(cn = tabulate(unlist(lapply(seq_along(gw), function(i) rep(gw[i]$edges$dt$edge.id, gw$dt$cn[i]))), nbins = length(gw$graph$edges)))  # edge CN = walk copies through it
 fx$toy_circ = fixture('toy_circ', gw$graph, gw$graph$footprint, list(gw), 'circular 4-node walk + CN 2 linear background')
 
 ## tiny 2 bp node revisited back to back (spline blow-up case), negative strand step

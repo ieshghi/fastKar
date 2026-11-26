@@ -7,7 +7,7 @@ kinf_toy = function(name = 'toy_repdup', k = 1, depth = 10, pix = 1e5, sim_pix =
     if (is.null(pix)) pix = sim_pix = max(5e3, round(sum(width(fx$ft)) / 60 / 1e3) * 1e3)
     truth = fx$gw[[k]]
     set.seed(seed)
-    gm = make_noisymap(forward_simulate(truth, target_region = fx$ft, depth = depth, pix.size = sim_pix, alpha = NULL), 2)[[1]]
+    gm = make_noisymap(forward_simulate(truth, target_region = fx$ft, depth = depth, pix.size = sim_pix), 2)[[1]]
     list(gg = fx$gg, ft = fx$ft, truth = truth, gm = gm, depth = depth, pix = pix)
 }
 
@@ -18,7 +18,7 @@ kinf_export = function(x, dir = tempfile('kinf_test_')) {
     list(dir = dir, out = out)
 }
 
-## R reference NLL of an exported folder: area-weighted NB NLL (compdats, theta 2, area0 = median bin width^2)
+## R reference NLL of an exported folder: area-weighted NB NLL (compdats, theta 2, area0 = median bin width^2) over pixels between kept bins
 ## of the observed map vs truth_expected.csv on the data bins (bins.csv; scoring is on the data bins since 2026-11-11)
 kinf_ref_nll = function(dir, if.diag = FALSE) {  # if.diag = FALSE: kinf's default (diagonal pixels not scored)
     tt = data.table::fread(file.path(dir, 'bins.csv'))
@@ -28,5 +28,9 @@ kinf_ref_nll = function(dir, if.diag = FALSE) {  # if.diag = FALSE: kinf's defau
     ex = data.table::fread(file.path(dir, 'truth_expected.csv'))
     d1 = data.table::copy(tmpl); d1[, value := 0]; d1[obs, value := i.value, on = c('i', 'j')]
     d2 = data.table::copy(tmpl); d2[, value := 0]; d2[ex, value := i.value, on = c('i', 'j')]
+    if ('keep' %in% names(tt)) {  # only pixels between kept bins, as kinf (exports before 2026-11-18: all kept)
+        k = toupper(as.character(tt$keep)) == 'TRUE'
+        d1 = d1[k[i] & k[j]]; d2 = d2[k[i] & k[j]]
+    }
     compdats(d1, d2, theta = 2, ifsum = TRUE, if.diag = if.diag, area0 = stats::median(width(gr))^2)
 }

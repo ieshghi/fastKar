@@ -85,7 +85,9 @@ def main():
     hic = None if a.spec else pr.HiC.load(folder, g)
     log(f'problem {folder}: {len(g.nodes)} node ends, {len(g.vnodes)} variable nodes' + ('' if hic is None else f', {hic.nbin} data bins (scored), {hic.ntile} tiles, {len(hic.tc_uid)} tile copies'))
     cons = bool(a.conserve); dg = bool(a.diag)
-    if cons and not np.isfinite(hic.Q_out):
+    if hic is not None and hic.model == 'alpha' and not cons:
+        sys.exit(f'error: {folder} is a fixed trans fraction export (model alpha), which needs --conserve 1')
+    if cons and hic.model == 'ratio' and not np.isfinite(hic.Q_out):
         sys.exit(f'error: --conserve 1 but {folder} has no conserve.csv: re-export with fastKar::prep_data_for_py()')
     depth_ratio = 1.0
     if a.rescale > 0:
@@ -138,7 +140,8 @@ def main():
         log(f'top {len(top)} karyotypes, NLL - best: ' + ' '.join(f"{t['E'] - best['E']:.3g}" for t in top))
     r = res['summary']
     summ = dict(problem=os.path.abspath(folder), device=str(devs[0].platform), depth=None if hic is None else hic.depth,
-                trans_ratio=None if hic is None else hic.trans_ratio, depth_ratio=depth_ratio, n_walks=len(wk), n_circular=int(sum(circular)),
+                trans_ratio=None if hic is None else hic.trans_ratio, model=None if hic is None else hic.model,
+                alpha=None if hic is None or hic.model != 'alpha' else hic.alpha, depth_ratio=depth_ratio, n_walks=len(wk), n_circular=int(sum(circular)),
                 conserve=bool(a.conserve), diag=dg, method=a.method, seed=a.seed, chains=r['chains'], steps=r['steps'], block=r['block'],
                 temps=[float(t) for t in temps], best_nll=best['E'], best_rel=best['E'] - ref,
                 n_var_nodes=r['n_var_nodes'], n_moves=r['n_moves'])

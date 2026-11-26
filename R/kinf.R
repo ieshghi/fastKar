@@ -338,18 +338,22 @@ kinf_check = function(python = NULL, backend = c('local', 'slurm'), device = c('
   gM(if (mc) gr.nochr(gm$gr) else gr.chr(gm$gr), gm$dat)
 }
 
-# observed map, depth and trans ratio for kinf: an .mcool path is read at the finest resolution <= pix.size on target_region. Depth and
-# trans.ratio NULL: both fitted by estimate.depthratio() (conserve FALSE: trans.ratio 1); only depth NULL: depth1 x K(1) / K(trans.ratio);
-# only trans.ratio NULL: 1. A gMatrix needs depth
+# observed map, depth and trans model for kinf: an .mcool path is read at the finest resolution <= pix.size on target_region.
+# Fixed trans fraction model (default; trans.ratio NULL and conserve): alpha and depth from estimate.alpha() where NULL (alpha given, depth NULL:
+# depth at that alpha). Previous model (trans.ratio given, or alpha FALSE, or conserve FALSE): depth and trans.ratio as before
+# (estimate.depthratio()). A gMatrix needs depth. Returns list(hic, depth, trans.ratio, alpha = NULL for the previous model)
 .kinf_read_hic = function(hic, gg, pix.size, target_region, depth = NULL, ploidy = 2, verbose = TRUE, trans.ratio = NULL,
-                          conserve = getOption('fastKar.conserve', TRUE)){
+                          conserve = getOption('fastKar.conserve', TRUE), alpha = getOption('fastKar.alpha', NULL)){
+  new = isTRUE(conserve) && is.null(trans.ratio) && !isFALSE(alpha)
   if (is.character(hic)){
     if (tools::file_ext(hic) != 'mcool') stop('hic: give a gMatrix or an .mcool path')
     avail = as.integer(names(rhdf5::h5read(hic, '/resolutions')))
     if (!any(avail <= pix.size)) stop('no mcool resolution <= pix.size (available: ', paste(sort(avail), collapse = ', '), ')')
     res = max(avail[avail <= pix.size])
     if (verbose) message('reading ', hic, ' at ', res, ' bp')
-    if (is.null(depth)){
+    if (new){
+      if (is.null(depth)){ e = estimate.alpha(hic, gg = gg, alpha = alpha); depth = e$depth; alpha = e$alpha }
+    } else if (is.null(depth)){
       if (is.null(trans.ratio) && isTRUE(conserve)){
         e = estimate.depthratio(hic, gg = gg, ploidy = ploidy); depth = e$depth; trans.ratio = e$trans.ratio
       } else {
@@ -359,9 +363,11 @@ kinf_check = function(python = NULL, backend = c('local', 'slurm'), device = c('
     }
     hic = .kinf_cooler(hic, res, target_region)
   } else if (is.null(depth)) stop('depth is required when hic is a gMatrix')
+  if (new && is.null(alpha)) alpha = alpha_gm12878
+  if (!new) alpha = NULL
   if (is.null(trans.ratio)) trans.ratio = 1
-  if (verbose) message('depth ', signif(depth, 4), ', trans.ratio ', signif(trans.ratio, 4))
-  list(hic = hic, depth = depth, trans.ratio = trans.ratio)
+  if (verbose) message('depth ', signif(depth, 4), if (new) paste0(', alpha ', signif(alpha, 4)) else paste0(', trans.ratio ', signif(trans.ratio, 4)))
+  list(hic = hic, depth = depth, trans.ratio = trans.ratio, alpha = alpha)
 }
 
 #' Temperature scale for infer_karyotype(): NLL change of one local move from random wirings.
@@ -378,16 +384,16 @@ kinf_check = function(python = NULL, backend = c('local', 'slurm'), device = c('
 #' @param trans.ratio as infer_karyotype()
 #' @return data.table, one row per move: node (variable node moved), cn (its CN), nll (random wiring), nll_moved, dnll
 #' @export
-temp.calibrate = function(gg, hic, pix.size = 1e6, target.region = NULL, n_moves = 1000, trans.ratio = NULL){
+temp.calibrate = function(gg, hic, pix.size = 1e6, target.region = NULL, n_moves = 1000, trans.ratio = NULL, alpha = getOption('fastKar.alpha', NULL)){
   py = kinf_python()
   .kinf_check_graph(gg)
   if (is.null(target.region)) target.region = streduce(gg$nodes$gr)
   if (!is.character(hic)) stop('hic: give the .mcool path (the depth is estimated from it)')
-  h = .kinf_read_hic(hic, gg, pix.size, target.region, trans.ratio = trans.ratio)
+  h = .kinf_read_hic(hic, gg, pix.size, target.region, trans.ratio = trans.ratio, alpha = alpha)
   wd = tempfile('kinf_calib_'); pdir = file.path(wd, 'problem')
   dir.create(pdir, recursive = TRUE, showWarnings = FALSE)
   prep_data_for_py(gg = gg, gm = h$hic, depth = h$depth, purity = 1, pix.size = pix.size, target_region = target.region,
-                   write.to.folder = paste0(pdir, '/'), trans.ratio = h$trans.ratio)
+                   write.to.folder = paste0(pdir, '/'), trans.ratio = h$trans.ratio, alpha = if (is.null(h$alpha)) FALSE else h$alpha)
   out = file.path(wd, 'calib.tsv')
   cmd = c(py, file.path(kinf_dir(), 'calibrate.py'), pdir, out, as.integer(n_moves), 0L,
           as.integer(isTRUE(getOption('fastKar.conserve', TRUE))), 0L)
@@ -459,8 +465,10 @@ temp.calibrate = function(gg, hic, pix.size = 1e6, target.region = NULL, n_moves
 #' @param diag score the diagonal (self-)pixels too (compmaps(if.diag = TRUE)) and include them in rescale totals; default
 #'   FALSE (2026-11-18: self-pixels are library dependent and not used for depth either).
 #' @param python kinf interpreter (default kinf_python()).
-#' @param trans.ratio library trans ratio (as forward_simulate()). NULL: fitted with the depth when depth is NULL too (conserve
-#'   only), else 1. Recorded in summary.
+#' @param trans.ratio previous model only: library trans ratio (as forward_simulate()). Giving it selects the previous model (fitted with the depth
+#'   by estimate.depthratio() when depth is NULL). Recorded in summary.
+#' @param alpha trans fraction of the fixed trans fraction model (the default model): NULL = estimate.alpha() (with the depth, when depth is NULL; else
+#'   0.325), a number = that, FALSE = the previous model. Recorded in summary.
 #' @return list(gw = gWalk on gg, summary = list from summary.json, trace = data.table of the search curve
 #'   (best and per-rung NLL per block), workdir); with topk > 1 also kars (list of gWalks, best first) and nlls;
 #'   with history_every > 0 also history;
@@ -471,7 +479,7 @@ infer_karyotype = function(gg, hic, depth = NULL, pix.size = 1e6, target_region 
                            backend = c('local', 'slurm'), slurm = list(), wait = TRUE, workdir = NULL,
                            truth = NULL, topk = 1, rescale = FALSE, history_every = 0, init = NULL,
                            init_random = 0, conserve = getOption('fastKar.conserve', TRUE), diag = FALSE, mask = NULL, python = NULL,
-                           verbose = TRUE, trans.ratio = NULL){
+                           verbose = TRUE, trans.ratio = NULL, alpha = getOption('fastKar.alpha', NULL)){
   method = match.arg(method); device = match.arg(device); backend = match.arg(backend)
   if (purity != 1) stop('purity != 1 is not supported by the Python model yet')
   py = kinf_python(python)
@@ -486,7 +494,7 @@ infer_karyotype = function(gg, hic, depth = NULL, pix.size = 1e6, target_region 
   if (backend == 'slurm' && grepl('^(/tmp|/var/tmp|/dev/shm)', workdir))
     warning('workdir ', workdir, ' is probably node-local; the Slurm job may not see it')
 
-  h = .kinf_read_hic(hic, gg, pix.size, target_region, depth, ploidy, verbose, trans.ratio, conserve); hic = h$hic; depth = h$depth
+  h = .kinf_read_hic(hic, gg, pix.size, target_region, depth, ploidy, verbose, trans.ratio, conserve, alpha); hic = h$hic; depth = h$depth
 
   cpu_likely = device == 'cpu' || (backend == 'local' && device == 'auto' && identical(kinf_config()$build, 'cpu'))
   if (cpu_likely && chains * steps >= 2e5)
@@ -496,7 +504,7 @@ infer_karyotype = function(gg, hic, depth = NULL, pix.size = 1e6, target_region 
   pdir = file.path(workdir, 'problem')
   dir.create(pdir, recursive = TRUE, showWarnings = FALSE)
   prep_data_for_py(gg = gg, gm = hic, depth = depth, purity = purity, pix.size = pix.size,
-                   target_region = target_region, write.to.folder = paste0(pdir, '/'), truth = truth, mask = mask, trans.ratio = h$trans.ratio)
+                   target_region = target_region, write.to.folder = paste0(pdir, '/'), truth = truth, mask = mask, trans.ratio = h$trans.ratio, alpha = if (is.null(h$alpha)) FALSE else h$alpha)
   init_file = .kinf_init_file(init, workdir)
   job = .kinf_launch(problem = pdir, workdir = workdir, python = py,
                      args = list(method = method, chains = chains, steps = steps, block = block, tmin = tmin,
