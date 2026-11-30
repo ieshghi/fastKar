@@ -240,49 +240,58 @@ def amp_trans_nll(g, hic, roles, theta=2.0, caps=(256, 1024, 4096), chunk=256):
         return cis, nll(cis, kn)
     return pr.Term(init, lambda aux: aux[1], update)
 
-def trans_excess_nll(g, hic, roles, tile, obs, theta=2.0, caps=(256, 1024, 4096), chunk=256):
-    """trans-excess vector NLL (user, 2026-11-25) as an incremental Term: x_g ~ NB(E_g R_g, theta) over the background bins g on other reference
+def trans_excess_nll(g, hic, roles, tile, obs, theta=2.0, caps=(256, 1024, 4096), chunk=256, extra=None):
+    """trans-excess vector NLL (user, 2026-11-25) as an incremental Term: x_g ~ NB(E_g R_g, theta) over the scored bins g on other reference
     chromosomes than the FISH tile `tile` (bin index); obs = (bin index of g, x_g, E_g = v_a O_g / V_g) as arrays. R_g = [M_ag / (w_a CN_a)] /
     [sum_h M_gh / sum_h w_h CN_h], h = background bins (roles B, bin_keep) on other chromosomes than g, M = expected_map(conserve=True) (cis along the
-    walks + conserved trans, all contacts; depth cancels). aux = (cis tile x B row, its NLL (unused), cis sums S_g over h, value): the tile row
-    reuses amp_trans_nll's incremental cis, S_g is updated over the background copies on the two walks through the swapped rows. +inf if any tiled bin's trans
-    budget is negative."""
+    walks + conserved trans, all contacts; depth cancels). Scored bins = background bins, plus `extra` (bin indices, e.g. bins near junctions to the
+    amplicon; user 2026-11-30): they are scored like background bins but are never reference bins h. aux = (cis tile x scored row, its NLL (unused),
+    cis sums S_g over h, value): the tile row reuses amp_trans_nll's incremental cis, S_g is updated over the scored / background copies on the two
+    walks through the swapped rows. +inf if any tiled bin's trans budget is negative."""
     import problem as pr
     K = pr.get_constants(); ch = np.asarray(roles['chr']); keep = np.asarray(hic.bin_keep, bool); Bb = np.nonzero(roles['B'] & keep)[0]
-    base = amp_trans_nll(g, hic, dict(chr=ch, A=np.arange(len(ch)) == tile, B=roles['B']), theta=theta, caps=caps, chunk=chunk)
-    bin_tc = hic.bin_of_tile[hic.tc_tile]; pos = np.where(np.isin(np.arange(hic.nbin), Bb), np.searchsorted(Bb, np.arange(hic.nbin)), -1)
-    cB = np.nonzero(pos[bin_tc] >= 0)[0]; nB, kB = len(cB), len(Bb); rB = jnp.asarray(pos[bin_tc][cB]); chB = jnp.asarray(ch[bin_tc][cB])
-    cBj = jnp.asarray(cB); uB = jnp.asarray(2 * hic.tc_uid[cB]); tcw = jnp.asarray(hic.tc_w); var_a = jnp.asarray(g.var_a); bot = jnp.asarray(hic.bin_of_tile); Bj = jnp.asarray(Bb)
+    ex = np.setdiff1d(np.asarray([] if extra is None else extra, int), Bb); assert keep[ex].all() and not (ex == tile).any()
+    Gb = np.union1d(Bb, ex); isG = np.isin(np.arange(hic.nbin), Gb)  # scored bins (rows); Bb = reference bins (columns)
+    base = amp_trans_nll(g, hic, dict(chr=ch, A=np.arange(len(ch)) == tile, B=isG), theta=theta, caps=caps, chunk=chunk)  # cis[0] = tile x Gb
+    bin_tc = hic.bin_of_tile[hic.tc_tile]; pos = lambda bb: np.where(np.isin(np.arange(hic.nbin), bb), np.searchsorted(bb, np.arange(hic.nbin)), -1)
+    pG, pB = pos(Gb), pos(Bb)
+    cG = np.nonzero(pG[bin_tc] >= 0)[0]; cB = np.nonzero(pB[bin_tc] >= 0)[0]; nG, nB, kG = len(cG), len(cB), len(Gb)
+    rG = jnp.asarray(pG[bin_tc][cG]); chG = jnp.asarray(ch[bin_tc][cG]); chB = jnp.asarray(ch[bin_tc][cB])
+    cGj, cBj = jnp.asarray(cG), jnp.asarray(cB); uG, uB = jnp.asarray(2 * hic.tc_uid[cG]), jnp.asarray(2 * hic.tc_uid[cB])
+    tcw = jnp.asarray(hic.tc_w); var_a = jnp.asarray(g.var_a); bot = jnp.asarray(hic.bin_of_tile); Bj, Gj = jnp.asarray(Bb), jnp.asarray(Gb)
     cn = np.bincount(np.asarray(hic.bin_of_tile)[np.asarray(hic.tc_tile)], weights=np.asarray(hic.tc_w), minlength=hic.nbin)  # w CN per bin
-    nchr = int(ch.max()) + 1; cBb = ch[Bb]; W = np.bincount(cBb, weights=cn[Bb], minlength=nchr); Wh = jnp.asarray(W.sum() - W[cBb]); wa = float(cn[tile]); cBbj = jnp.asarray(cBb)
-    gi, x, E = np.asarray(obs[0]), jnp.asarray(obs[1], float), jnp.asarray(obs[2], float); assert np.isin(gi, Bb).all() and (ch[gi] != ch[tile]).all()
-    iG = jnp.asarray(pos[gi])
-    def bsum(kars, s, v):  # sum over (kar, sign) of sign x cis contacts of each background copy with the background copies on other chromosomes, per bin
-        n = len(s); m = -(-n // chunk); pad = m * chunk - n
-        sI, vI = jnp.pad(s, (0, pad)).reshape(m, chunk), jnp.pad(v, (0, pad)).reshape(m, chunk); J = cBj[s][None, :]; wJ = tcw[cBj[s]][None, :]; cJ = chB[s][None, :]
+    nchr = int(ch.max()) + 1; cBb, cGb = ch[Bb], ch[Gb]; W = np.bincount(cBb, weights=cn[Bb], minlength=nchr); Wh = jnp.asarray(W.sum() - W[cGb]); wa = float(cn[tile])
+    cBbj, cGbj = jnp.asarray(cBb), jnp.asarray(cGb)
+    gi, x, E = np.asarray(obs[0]), jnp.asarray(obs[1], float), jnp.asarray(obs[2], float); assert np.isin(gi, Gb).all() and (ch[gi] != ch[tile]).all()
+    iG = jnp.asarray(pG[gi])
+    def gsum(kars, sI, vI, sJ, vJ):  # sum over (kar, sign) of sign x cis contacts of scored copies cG[sI] with background copies cB[sJ] on other chromosomes, per scored bin
+        n = len(sI); m = -(-n // chunk); pad = m * chunk - n
+        sI, vI = jnp.pad(sI, (0, pad)).reshape(m, chunk), jnp.pad(vI, (0, pad)).reshape(m, chunk); J = cBj[sJ][None, :]; wJ = tcw[cBj[sJ]][None, :]; cJ = chB[sJ][None, :]
         def body(S, q):
-            t, u = q; I = cBj[t][:, None]
+            t, u = q; I = cGj[t][:, None]
             C = sum(sg * pr.pair_contacts(pr.tc_dist(hic, k, I, J), tcw[I], wJ, pr.tc_circ(hic, k, I, J), K=K) for k, sg in kars)
-            C = jnp.where(u[:, None] & v[None, :] & (chB[t][:, None] != cJ), C, 0.0)
-            return S + jax.ops.segment_sum(C.sum(1), rB[t], num_segments=kB), None
-        return jax.lax.scan(body, jnp.zeros(kB), (sI, vI))[0]
+            C = jnp.where(u[:, None] & vJ[None, :] & (chG[t][:, None] != cJ), C, 0.0)
+            return S + jax.ops.segment_sum(C.sum(1), rG[t], num_segments=kG), None
+        return jax.lax.scan(body, jnp.zeros(kG), (sI, vI))[0]
     def value(cis, S, kar):
-        num, Q, s = pr.trans_model(hic, kar, K); nb = jax.ops.segment_sum(num, bot, num_segments=hic.nbin); n = nb[Bj]
-        d = n.sum() - jax.ops.segment_sum(n, cBbj, num_segments=nchr)[cBbj]
-        R = ((cis[0] + nb[tile] * n / Q) / wa) / ((S + n * d / Q) / Wh); mu = E * R[iG]
+        num, Q, s = pr.trans_model(hic, kar, K); nb = jax.ops.segment_sum(num, bot, num_segments=hic.nbin); n = nb[Bj]; nG_ = nb[Gj]
+        d = n.sum() - jax.ops.segment_sum(n, cBbj, num_segments=nchr)[cGbj]  # trans budget of the background bins on other chromosomes than each scored bin
+        R = ((cis[0] + nb[tile] * nG_ / Q) / wa) / ((S + nG_ * d / Q) / Wh); mu = E * R[iG]
         bad = jnp.isnan(s) if hic.model == 'alpha' else jnp.any(nb < 0)  # the scale s cancels in R_g
         return jnp.where(bad, jnp.inf, -jnp.sum(pr.nb_logpmf(x, mu, theta)))
-    cps = [c for c in sorted(caps) if c < nB] + [nB]; lc = jnp.asarray(cps)
-    def branch(c):
+    cps = [(min(c, nG), min(c, nB)) for c in caps if c < max(nG, nB)] + [(nG, nB)]
+    lI, lJ = jnp.asarray([c[0] for c in cps]), jnp.asarray([c[1] for c in cps])
+    def branch(ci, cj):
         def f(a):
-            mask, ko, kn = a; s = jnp.nonzero(mask, size=c, fill_value=0)[0]
-            return bsum([(kn, 1.0), (ko, -1.0)], s, jnp.arange(c) < mask.sum())
+            mI, mJ, ko, kn = a; sI = jnp.nonzero(mI, size=ci, fill_value=0)[0]; sJ = jnp.nonzero(mJ, size=cj, fill_value=0)[0]
+            return gsum([(kn, 1.0), (ko, -1.0)], sI, jnp.arange(ci) < mI.sum(), sJ, jnp.arange(cj) < mJ.sum())
         return f
-    br = [branch(c) for c in cps]
+    br = [branch(*c) for c in cps]
     def init(kar):
-        a = base.init(kar); S = bsum([(kar, 1.0)], jnp.arange(nB), jnp.ones(nB, bool)); return a[0], a[1], S, value(a[0], S, kar)
+        a = base.init(kar); S = gsum([(kar, 1.0)], jnp.arange(nG), jnp.ones(nG, bool), jnp.arange(nB), jnp.ones(nB, bool)); return a[0], a[1], S, value(a[0], S, kar)
     def update(aux, ko, kn, i, j):
         a = base.update((aux[0], aux[1]), ko, kn, i, j); wi, wj = ko.wid[var_a[i]], ko.wid[var_a[j]]
-        mask = (ko.wid[uB] == wi) | (ko.wid[uB] == wj)
-        S = aux[2] + jax.lax.switch(jnp.searchsorted(lc, mask.sum()), br, (mask, ko, kn)); return a[0], a[1], S, value(a[0], S, kn)
+        mI = (ko.wid[uG] == wi) | (ko.wid[uG] == wj); mJ = (ko.wid[uB] == wi) | (ko.wid[uB] == wj)
+        k = jnp.maximum(jnp.searchsorted(lI, mI.sum()), jnp.searchsorted(lJ, mJ.sum()))
+        S = aux[2] + jax.lax.switch(k, br, (mI, mJ, ko, kn)); return a[0], a[1], S, value(a[0], S, kn)
     return pr.Term(init, lambda aux: aux[3], update)

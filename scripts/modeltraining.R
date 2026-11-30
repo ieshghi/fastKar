@@ -19,7 +19,7 @@
 #   10 kb pixels to a point density (forward_pixel_cpp);
 #   diagonal: mean diagonal count of fully kept coarse bins per resolution, linear fit in log area;
 #   theta: direct NB ML (MASS::theta.ml diverges here) on kept pixels (both bins >= half kept), diagonal excluded, pixel integration and
-#   balanced trans on; 1 Mb all pixels, 100 kb a seeded 1% sample.
+#   fixed background fraction model at estimate.alpha()'s alpha and depth (theta_kept_alpha.rds); 1 Mb all pixels, 100 kb a seeded 1% sample.
 # Run from anywhere (~30 min, 6 cores): Rscript ~/git/fastKar/scripts/modeltraining.R
 #
 library(data.table)
@@ -146,11 +146,14 @@ save(depth_calibration, file = file.path(pkg, 'data/depth_calibration.rda'))
 local({ owd = setwd(path.expand(pkg)); on.exit(setwd(owd)); source('scripts/export_kinf_model.R') })
 suppressMessages(devtools::load_all(pkg, quiet = TRUE))
 
-# ---- theta: NB ML on GM12878 pixels under the installed model (pixel integration always on; balanced trans on)
-# expected cis = simulate_diploid_map(depth = calibrated depth / 2) (haploid depth, as forward_simulate's diploid component);
-# trans = depth/2 x D x w_i w_j x B_i B_j, B = reference_trans_weights(); both x kept fractions f_i f_j. Observed = kept x kept 10 kb counts.
-options(fastKar.conserve = TRUE)
-cm = conserve_model(); cat('conserve K', cm$K, ' S_ref', cm$S_ref, '\n')
+# ---- theta: NB ML on GM12878 pixels under the installed model (pixel integration; fixed background fraction model, 2026-11-25)
+# alpha and depth of this library from estimate.alpha() (reference diploid genome, mask the map: whole-genome model, only kept x kept
+# pixels observed); expected = simulate_diploid_map(depth / 2, alpha) (haploid depth, as forward_simulate's diploid component),
+# x kept fractions f_i f_j. Trans pixels in closed form, the same terms (2 depth/2 s ap_i ap_j / Q, from .alpha_weights() on the
+# whole reference genome). Observed = kept x kept 10 kb counts. (Previous model, 2026-11-17: theta_kept_conserve.rds.)
+ea = estimate.alpha(hic.file, mask = mask.file); cat('estimate.alpha: alpha', ea$alpha, ' depth', ea$depth, ' K', ea$K, ' v', ea$v, '\n')
+cm = conserve_model(); Lref = cm$chrlen; Gref = 2 * sum(Lref); cisref = 2 * sum(.conserve_refint(cm, 0, Lref, Lref))
+aw_of = function(t) .alpha_weights(2 * .conserve_refint(cm, t$start - 1, t$end, .conserve_lengths(t$seqnames, NULL, t$end)), 2 * t$w, cisref, Gref, ea$alpha)
 theta_px = function(rr, frac){
 	f = as.integer(rr/fine)
 	cb = bins[, .(a = sum(kbp), w = sum(width), start = min(start), end = max(end)), by = .(seqnames, I = (k - 1L) %/% f)][, frac := a/w]
@@ -163,11 +166,11 @@ theta_px = function(rr, frac){
 		obs = x[, .(obs = sum(counts)), by = .(i = as.integer(x/fine) %/% f + 1L, j = as.integer(y/fine) %/% f + 1L)]
 		ta = cb[seqnames == A]; tb = cb[seqnames == B]
 		if (A == B){
-			sim = simulate_diploid_map(ta[, .(seqnames, start, end, width = w)], depth = depth/2, gm.out = FALSE, alpha = NULL)$dat
+			sim = simulate_diploid_map(ta[, .(seqnames, start, end, width = w)], depth = ea$depth/2, gm.out = FALSE, alpha = ea$alpha)$dat
 			m = sim[i < j, .(i, j, mu = value * ta$frac[i] * ta$frac[j])]
 		} else {
-			Ba = reference_trans_weights(ta[, .(seqnames, start, end, width = w)]); Bb = reference_trans_weights(tb[, .(seqnames, start, end, width = w)])
-			m = CJ(i = seq_len(nrow(ta)), j = seq_len(nrow(tb)))[, mu := depth/2 * interchrom_density * ta$w[i] * tb$w[j] * Ba[i] * Bb[j] * ta$frac[i] * tb$frac[j]]
+			wa = aw_of(ta); wb = aw_of(tb)
+			m = CJ(i = seq_len(nrow(ta)), j = seq_len(nrow(tb)))[, mu := ea$depth * wa$s * wa$ap[i] * wb$ap[j] / wa$Q * ta$frac[i] * tb$frac[j]]
 		}
 		m = m[ta$frac[i] >= 0.5 & tb$frac[j] >= 0.5]
 		m = merge(m, obs, by = c('i', 'j'), all.x = TRUE)[is.na(obs), obs := 0]
@@ -181,5 +184,5 @@ nb_theta = function(y, mu) exp(optimize(function(lt) -sum(dnbinom(y, size = exp(
 px = rbind(theta_px(1e6, 1), theta_px(1e5, 0.01))
 fits = px[, .(theta_cis = nb_theta(obs[cis], mu[cis]), theta_trans = nb_theta(obs[!cis], mu[!cis]), theta_all = nb_theta(obs, mu),
 	n_cis = sum(cis), n_trans = sum(!cis), oe_cis = sum(obs[cis])/sum(mu[cis]), oe_trans = sum(obs[!cis])/sum(mu[!cis])), by = res]
-saveRDS(list(px = px, fits = fits, K = cm$K, S_ref = cm$S_ref), paste0(outdir, 'theta_kept_conserve.rds'))
+saveRDS(list(px = px, fits = fits, alpha = ea$alpha, depth = ea$depth, K = ea$K, v = ea$v), paste0(outdir, 'theta_kept_alpha.rds'))
 print(fits)
