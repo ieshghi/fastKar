@@ -35,7 +35,7 @@ test_that('maps are linear in depth and in walk CN', {
         a = vals(fs(gw, target_region = fx$ft, pix.size = pix, depth = 10, gm.out = FALSE))
         b = vals(fs(gw, target_region = fx$ft, pix.size = pix, depth = 25, gm.out = FALSE))
         expect_equal(b, 2.5 * a, tolerance = 1e-13, info = nm)
-        ## walk CN (previous model, alpha = NULL: in the fixed trans fraction model the walks' CN also moves the genome mean cis Fbar, hence the cis amplitude): without the interchromosomal term (which depends on node CN only) the map scales
+        ## walk CN (previous model, alpha = NULL: in the fixed background fraction model the walks' CN also moves the genome mean cis Fbar, hence the cis amplitude): without the interchromosomal term (which depends on node CN only) the map scales
         cn0 = if (is.null(gw$dt$cn)) rep(1, length(gw)) else gw$dt$cn
         m1 = vals(fs(as_walk_list(gw, cn = cn0), target_region = fx$ft, pix.size = pix, if.interchr = FALSE, gm.out = FALSE, alpha = NULL))
         m3 = vals(fs(as_walk_list(gw, cn = 3 * cn0), target_region = fx$ft, pix.size = pix, if.interchr = FALSE, gm.out = FALSE, alpha = NULL))
@@ -59,9 +59,9 @@ test_that('per-walk maps plus the interchromosomal term sum to the if.sum = TRUE
         tt = total$gr
         tm = make_template_dat(tt)
         pp = opt('prep_for_sim')(fx$gw[[1]], fx$ft, pix)
-        x = opt('.walk_cis')(fx$gw[[1]], pp$tiled.target, pp$widthdt)  # fixed trans fraction model at the default alpha
-        aw = opt('.alpha_weights')(x$phi, x$cnw, pp$tiled.target$width, x$cis, x$G, opt('alpha_gm12878'))
-        inter = data.table(i = tm$i, j = tm$j, value = depth * aw$amp * aw$rho * tm$widthprod * aw$B[tm$i] * aw$B[tm$j])
+        x = opt('.walk_cis')(fx$gw[[1]], pp$tiled.target, pp$widthdt)  # fixed background fraction model at the default alpha
+        aw = opt('.alpha_weights')(x$phi, x$cnw, x$cis, x$G, opt('alpha_gm12878'))
+        inter = data.table(i = tm$i, j = tm$j, value = depth * aw$s * aw$ap[tm$i] * aw$ap[tm$j] / aw$Q)
         inter = double_samelocus_pixels(inter, tt)$value # toy_circ has overlapping nodes
         s =Reduce(`+`, lapply(per, function(d) d[order(id)]$value))
         expect_equal(s + inter, vals(total), tolerance = 1e-12, info = nm)

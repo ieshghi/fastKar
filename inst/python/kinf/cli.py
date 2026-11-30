@@ -86,7 +86,7 @@ def main():
     log(f'problem {folder}: {len(g.nodes)} node ends, {len(g.vnodes)} variable nodes' + ('' if hic is None else f', {hic.nbin} data bins (scored), {hic.ntile} tiles, {len(hic.tc_uid)} tile copies'))
     cons = bool(a.conserve); dg = bool(a.diag)
     if hic is not None and hic.model == 'alpha' and not cons:
-        sys.exit(f'error: {folder} is a fixed trans fraction export (model alpha), which needs --conserve 1')
+        sys.exit(f'error: {folder} is a fixed background fraction export (model alpha), which needs --conserve 1')
     if cons and hic.model == 'ratio' and not np.isfinite(hic.Q_out):
         sys.exit(f'error: --conserve 1 but {folder} has no conserve.csv: re-export with fastKar::prep_data_for_py()')
     depth_ratio = 1.0

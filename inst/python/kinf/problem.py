@@ -536,28 +536,31 @@ def conserve_trans(hic, kar, K=None):
     return num, Q
 
 def _alpha_trans(hic, kar, K):
-    """fixed trans fraction model (R/conserve.R, .alpha_weights()): Fbar = mean cis per copy-bp over the genome (walks + 2 reference copies
-    outside the graph) + E, kappa = Fbar / (1 - alpha); num_tc = kappa w - (I + E w), Q = G (kappa - Fbar); scale s = c depth (1 - alpha) / Fbar
-    multiplies cis and trans. s = nan if any tile has negative trans (fastKar: error negative_trans), so the state scores +inf."""
+    """fixed background fraction model (R/conserve.R; derivation and notation ~/public_html/reports/balanced_trans_model):
+    M_IJ = K [(1 - alpha) c_IJ + alpha p_I p_J], alpha p_I = w_I / G - (1 - alpha) f_I. G = copy-bp of the genome (walks + 2 reference copies
+    outside the graph), Gc = all cis ends of the genome (kernel cis >= 10 kb + E per copy-bp below), f_I = cis ends of the copies of
+    tile I / Gc, c_IJ = C_IJ / Gc (C = the kernel's walk contacts, the cis part of the tile map). Returns (num, Q, s) of trans_model(), the map
+    being s [C + num_p num_q / Q]: num = alpha p_I, s = K (1 - alpha) / Gc and Q = alpha (1 - alpha) / Gc, so that s C = K (1 - alpha) c and
+    s num_p num_q / Q = K alpha p_p p_q (K = contact_ends_per_bp_1x x depth x G). s = nan if any tile has alpha p_I < 0 (fastKar: error
+    negative_trans), so the state scores +inf."""
     al = hic.alpha; E = K['conserve_E']
     a, z = kar.coord[0::2], kar.coord[1::2]
     x1, x2 = jnp.minimum(a, z), jnp.maximum(a, z)
     G = jnp.sum(x2 - x1) + hic.G_out
-    Fbar = (jnp.sum(_seg_cis(x1, x2, kar.L[0::2], kar.iscyc[0::2], K)) + hic.cis_out) / G + E
-    kap = Fbar / (1 - al)
+    Gc = jnp.sum(_seg_cis(x1, x2, kar.L[0::2], kar.iscyc[0::2], K)) + hic.cis_out + E * G
     e0 = 2 * jnp.asarray(hic.tc_uid); w = jnp.asarray(hic.tc_w)
     c0, c1 = kar.coord[e0], kar.coord[e0 + 1]
     xc = c0 + jnp.sign(c1 - c0) * jnp.asarray(hic.offL)  # tile-copy centre along its walk
-    num_tc = kap * w - _seg_cis(xc - w / 2, xc + w / 2, kar.L[e0], kar.iscyc[e0], K) - E * w
-    num = jax.ops.segment_sum(num_tc, jnp.asarray(hic.tc_tile), num_segments=hic.ntile)
-    cnw = jnp.asarray(hic.tile_cn * hic.tile_w)
-    s = K['contact_ends_per_bp_1x'] * hic.depth * (1 - al) / Fbar
-    s = jnp.where(jnp.any(num < -1e-9 * kap * cnw), jnp.nan, s)
-    return num, G * (kap - Fbar), s
+    f = (_seg_cis(xc - w / 2, xc + w / 2, kar.L[e0], kar.iscyc[e0], K) + E * w) / Gc  # f_i of every tile copy
+    ap = jax.ops.segment_sum(w / G - (1 - al) * f, jnp.asarray(hic.tc_tile), num_segments=hic.ntile)  # alpha p_I
+    wI = jnp.asarray(hic.tile_cn * hic.tile_w)  # w_I = copy-bp of tile I
+    s = K['contact_ends_per_bp_1x'] * hic.depth * G * (1 - al) / Gc
+    s = jnp.where(jnp.any(ap < -1e-9 * wI / G), jnp.nan, s)
+    return ap, al * (1 - al) / Gc, s
 
 def trans_model(hic, kar, K=None):
     """(num per tile, Q, s) of the export's trans model: expected tile map = s [cis + num_p num_q / Q], cis = the kernel's walk contacts.
-    model 'ratio' (previous model): conserve_trans(), s = depth / 2. model 'alpha': _alpha_trans()."""
+    model 'ratio' (previous model): conserve_trans(), s = depth / 2. model 'alpha' (fixed background fraction): _alpha_trans()."""
     K = K or get_constants()
     if hic.model == 'alpha':
         return _alpha_trans(hic, kar, K)
@@ -618,7 +621,7 @@ class HiC:
         new = cv is not None and 'trans_ratio' in cv.columns
         h.trans_ratio = float(cv['trans_ratio'].iloc[0]) if new else 1.0
         h.K = float(cv['K'].iloc[0]) if new else get_constants()['conserve_K']
-        # trans model of the export: 'alpha' (fixed trans fraction, fastKar default since 2026-11-25) or 'ratio' (previous; folders without a model column)
+        # trans model of the export: 'alpha' (fixed background fraction, fastKar default since 2026-11-25) or 'ratio' (previous; folders without a model column)
         h.model = str(cv['model'].iloc[0]) if cv is not None and 'model' in cv.columns else 'ratio'
         if h.model == 'alpha':
             h.alpha = float(cv['alpha'].iloc[0]); h.cis_out = float(cv['cis_out'].iloc[0]); h.G_out = float(cv['G_out'].iloc[0])
@@ -669,7 +672,7 @@ def expected_map(hic, kar, dcut=1e10, conserve=False):
     trans term (as forward_simulate(conserve = TRUE))"""
     a = jnp.arange(len(hic.tc_uid)); I, J = a[:, None], a[None, :]
     if getattr(hic, 'model', 'ratio') == 'alpha':
-        if not conserve: raise ValueError('a fixed trans fraction export (model alpha) needs conserve = True')
+        if not conserve: raise ValueError('a fixed background fraction export (model alpha) needs conserve = True')
         num, Q, s = trans_model(hic, kar)
         return contact_model(tc_dist(hic, kar, I, J), jnp.asarray(hic.tc_w), jnp.asarray(hic.tc_tile), jnp.asarray(hic.tile_w),
                              jnp.asarray(hic.tile_cn), 2 * s, dcut, K=get_constants(), C=tc_circ(hic, kar, I, J), trans=(num, Q))
@@ -729,7 +732,7 @@ def nll_term(g, hic, dcut=1e10, theta=2.0, weighted=True, caps=(64, 128, 256, 51
     var_a = jnp.asarray(g.var_a)
     ntc = len(hic.tc_uid); ntile = hic.ntile; nbin = hic.nbin
     am = getattr(hic, 'model', 'ratio') == 'alpha'
-    if am and not conserve: raise ValueError('a fixed trans fraction export (model alpha) needs conserve = True')
+    if am and not conserve: raise ValueError('a fixed background fraction export (model alpha) needs conserve = True')
     hd = 1.0 if am else 0.5 * hic.depth  # model alpha: the cis map is kept unscaled (the scale depends on the wiring)
     Lu = jnp.asarray(2 * hic.tc_uid); tc_w = jnp.asarray(hic.tc_w); tile_of = jnp.asarray(hic.tc_tile)
     w = hic.bin_w

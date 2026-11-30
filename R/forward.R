@@ -16,7 +16,7 @@
 #' @param prepped optional result of prep_for_sim() for this graph, target_region and pix.size, reused instead of tiling again (target_region, pix.size and if.comps are then not used for tiling)
 #' @param conserve use the contact-conserving trans term (R/conserve.R): every copy-bp has the same total contacts, so copies that lose cis (circles, short walks, walk ends) get more trans. Default getOption('fastKar.conserve', TRUE)
 #' @param trans.ratio the library's trans density relative to GM12878 (R/conserve.R), as fitted by estimate.depthratio() together with depth; scales interchrom_density (also with conserve = FALSE). Default 1
-#' @param alpha trans fraction of all contacts: fixed trans fraction model (R/conserve.R; conserve and trans.ratio are then not used, depth is per copy-bp in GM12878 units). Default: option fastKar.alpha, else GM12878's 0.325. NULL or FALSE: the previous model, which the default also gives way to when trans.ratio, conserve = FALSE or model > 0 is set
+#' @param alpha background fraction of all contacts: fixed background fraction model (R/conserve.R; conserve and trans.ratio are then not used, depth is per copy-bp in GM12878 units). Default: option fastKar.alpha, else GM12878's 0.325. NULL or FALSE: the previous model, which the default also gives way to when trans.ratio, conserve = FALSE or model > 0 is set
 #' @return either a gMatrix (gm.out = if.sum = T), a list of gMatrices (gm.out = T, if.sum = F), a data.table (gm.out = F, if.sum = T), or a list of data.tables (gm.out = if.sum = F)
 forward_simulate <- function(walks,target_region = NULL,pix.size=1e5,if.comps=FALSE,mc.cores=1,if.sum=TRUE,depth=1,purity=1,model=0,if.interchr=T,gm.out=T,prepped=NULL,conserve=getOption('fastKar.conserve',TRUE),trans.ratio=1,alpha=getOption('fastKar.alpha',alpha_gm12878)){
     if (!is.numeric(purity) || length(purity) != 1 || is.na(purity) || purity < 0 || purity > 1){
@@ -161,7 +161,7 @@ double_samelocus_pixels <- function(dat, tiled.target){
 #' @param gm.out boolean, chooses whether to return a gMatrix or a data.table (defaults to TRUE, returning a gMatrtix)
 #' @param conserve contact-conserving trans term (trans_weights() replaces the tile CN in the trans term); default getOption('fastKar.conserve', TRUE)
 #' @param trans.ratio the library's trans density relative to GM12878 (R/conserve.R), as fitted by estimate.depthratio() together with depth; scales interchrom_density (also with conserve = FALSE). Default 1
-#' @param alpha trans fraction of all contacts: fixed trans fraction model (R/conserve.R; conserve and trans.ratio are then not used, depth is per copy-bp in GM12878 units). Default: option fastKar.alpha, else GM12878's 0.325. NULL or FALSE: the previous model, which the default also gives way to when trans.ratio, conserve = FALSE or model > 0 is set
+#' @param alpha background fraction of all contacts: fixed background fraction model (R/conserve.R; conserve and trans.ratio are then not used, depth is per copy-bp in GM12878 units). Default: option fastKar.alpha, else GM12878's 0.325. NULL or FALSE: the previous model, which the default also gives way to when trans.ratio, conserve = FALSE or model > 0 is set
 #' @return either a gMatrix (gm.out = if.sum = T), a list of gMatrices (gm.out = T, if.sum = F), a data.table (gm.out = F, if.sum = T), or a list of data.tables (gm.out = if.sum = F)
 simulate_walks <- function(walks,tiled.target,widthdt,if.comps=F,mc.cores=1,if.sum=T,depth=1,model=0,if.interchr=T,gm.out=T,conserve=getOption('fastKar.conserve',TRUE),trans.ratio=1,alpha=getOption('fastKar.alpha',alpha_gm12878)){
     # walks is either a gWalk object or a list with elements: snode.id, circular
@@ -200,13 +200,13 @@ simulate_walks <- function(walks,tiled.target,widthdt,if.comps=F,mc.cores=1,if.s
     if (!is.null(alpha)){
         # depth here is haploid (depth / 2 of forward_simulate()), contact_ends_per_bp_1x is per unit of forward_simulate()'s depth
         x = .walk_cis(walks, tiled.target, widthdt)
-        aw = .alpha_weights(x$phi, x$cnw, tiled.target$width, x$cis, x$G, alpha)
-        depth = 2 * depth * aw$amp; rho = aw$rho
+        aw = .alpha_weights(x$phi, x$cnw, x$cis, x$G, alpha)
+        depth = 2 * depth * aw$s; rho = 1 / aw$Q  # map = depth s [C + ap_I ap_J / Q]
     }
     if(if.sum){
         acc = walk_acc(seq_along(walk.cn), walk.cn)
         interchr = if.interchr & model==0
-        trans.cn = if (!is.null(alpha)) aw$B else if (interchr && isTRUE(conserve)) trans_weights(walks, tiled.target, widthdt, trans.ratio)$B else tiled.target$cn
+        trans.cn = if (!is.null(alpha)) aw$ap / tiled.target$width else if (interchr && isTRUE(conserve)) trans_weights(walks, tiled.target, widthdt, trans.ratio)$B else tiled.target$cn
         total.counts = setDT(forward_assemble_cpp(as.numeric(tiled.target$width), as.numeric(trans.cn), acc, depth,
                                                   rho, interchr))
         if (interchr){
@@ -431,7 +431,7 @@ symmetrize <- function(input.mat){
 #' @param conserve contact-conserving trans term (reference_trans_weights() in place of CN 2); default getOption('fastKar.conserve', TRUE)
 #' @param seqlengths optional chromosome lengths for the reference positions under conserve (else hg38 calibration lengths)
 #' @param trans.ratio the library's trans density relative to GM12878 (R/conserve.R), as fitted by estimate.depthratio() together with depth; scales interchrom_density (also with conserve = FALSE). Default 1
-#' @param alpha trans fraction of all contacts: fixed trans fraction model (R/conserve.R; conserve and trans.ratio are then not used, depth is per copy-bp in GM12878 units). Default: option fastKar.alpha, else GM12878's 0.325. NULL or FALSE: the previous model, which the default also gives way to when trans.ratio, conserve = FALSE or model > 0 is set
+#' @param alpha background fraction of all contacts: fixed background fraction model (R/conserve.R; conserve and trans.ratio are then not used, depth is per copy-bp in GM12878 units). Default: option fastKar.alpha, else GM12878's 0.325. NULL or FALSE: the previous model, which the default also gives way to when trans.ratio, conserve = FALSE or model > 0 is set
 #' @return either a gMatrix or a list with tiled target and contact data.table
 simulate_diploid_map = function(tiled.target,if.comps=FALSE,depth=1,model=0,if.interchr=TRUE,gm.out=TRUE,conserve=getOption('fastKar.conserve',TRUE),seqlengths=NULL,trans.ratio=1,alpha=getOption('fastKar.alpha',alpha_gm12878)){
     if (missing(tiled.target) || is.null(tiled.target)){
@@ -464,10 +464,10 @@ simulate_diploid_map = function(tiled.target,if.comps=FALSE,depth=1,model=0,if.i
         if (!is.null(alpha)){
             m = conserve_model(); L = m$chrlen; G = 2 * sum(L)
             phi = 2 * .conserve_refint(m, tiled.target$start - 1, tiled.target$end, .conserve_lengths(tiled.target$seqnames, seqlengths, tiled.target$end))
-            aw = .alpha_weights(phi, 2 * tiled.target$width, tiled.target$width, 2 * sum(.conserve_refint(m, 0, L, L)), G, alpha)
-            depth = 2 * depth * aw$amp; rho = aw$rho
+            aw = .alpha_weights(phi, 2 * tiled.target$width, 2 * sum(.conserve_refint(m, 0, L, L)), G, alpha)
+            depth = 2 * depth * aw$s; rho = 1 / aw$Q
         }
-        trans.cn = if (!is.null(alpha)) aw$B else if (if.interchr && isTRUE(conserve)) reference_trans_weights(tiled.target, seqlengths, trans.ratio) else tiled.target$cn
+        trans.cn = if (!is.null(alpha)) aw$ap / tiled.target$width else if (if.interchr && isTRUE(conserve)) reference_trans_weights(tiled.target, seqlengths, trans.ratio) else tiled.target$cn
         out.dat = setDT(forward_assemble_cpp(as.numeric(tiled.target$width), as.numeric(trans.cn), cis, depth,
                                              rho, if.interchr))
     } else{

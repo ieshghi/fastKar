@@ -24,7 +24,7 @@
 #'   gm_dat.csv holds the observed counts on the data bins (i, j index bins.csv rows); tiled_target.csv has each
 #'   tile's bin.id.
 #' @param trans.ratio library trans ratio (previous model; as forward_simulate(); fitted by estimate.depthratio() together with depth)
-#' @param alpha trans fraction (fixed trans fraction model; as forward_simulate(), default option fastKar.alpha, else 0.325); NULL / FALSE or trans.ratio != 1: previous model. Recorded in conserve.csv (column model).
+#' @param alpha background fraction (fixed background fraction model; as forward_simulate(), default option fastKar.alpha, else 0.325); NULL / FALSE or trans.ratio != 1: previous model. Recorded in conserve.csv (column model).
 #' @return named list of the exported tables (conserve.csv: Q_out of conserve_outside(), trans_ratio and K of conserve_model(trans.ratio), used by kinf).
 prep_data_for_py <- function(gg,gm,depth,purity=1,pix.size=1e5,target_region=NULL,write.to.folder=NULL,truth=NULL,mask=NULL,trans.ratio=1,alpha=getOption('fastKar.alpha',alpha_gm12878)){ 
   alpha = .resolve_alpha(alpha, missing(alpha), trans.ratio, getOption('fastKar.conserve',TRUE))
@@ -170,7 +170,7 @@ bestfit_search = function(graph,hic,nsample,depth,pix.size=NULL,target_region=NU
 			prepped = prep_for_sim(gw[[1]],sim_region,pix.size)
 		}
 	}
-	# karyotypes with negative trans contacts at this trans fraction are dropped (NULL)
+	# karyotypes with negative background contacts at this background fraction are dropped (NULL)
 	simulate = function(w) tryCatch(forward_simulate(w,target_region=sim_region,pix.size=pix.size,depth=depth,purity=purity,prepped=prepped,trans.ratio=trans.ratio,alpha=alpha),
 		negative_trans = function(e) NULL)
 	if (verbose==F){
@@ -180,8 +180,8 @@ bestfit_search = function(graph,hic,nsample,depth,pix.size=NULL,target_region=NU
 	}
 	bad = vapply(sims,is.null,logical(1))
 	if (any(bad)){
-		if (all(bad)) stop('every sampled karyotype has negative trans contacts at alpha = ',signif(alpha,3))
-		warning(sum(bad),' of ',length(gw),' sampled karyotypes dropped: negative trans contacts at alpha = ',signif(alpha,3),call.=FALSE)
+		if (all(bad)) stop('every sampled karyotype has negative background contacts at alpha = ',signif(alpha,3))
+		warning(sum(bad),' of ',length(gw),' sampled karyotypes dropped: negative background contacts at alpha = ',signif(alpha,3),call.=FALSE)
 		gw = gw[!bad]; sims = sims[!bad]
 	}
 	# The genome-wide depth estimate can be off locally, so rescale all candidates by one shared factor

@@ -126,14 +126,17 @@ trans_weights = function(walks, tiled.target, widthdt, trans.ratio = 1){
     list(B = (m$K * x$cnw - x$phi) / (tiled.target$width * m$D * S), S = S, outside_bp = x$outside_bp)
 }
 
-# Fixed trans fraction model (2026-11-25, derivation ~/public_html/reports/balanced_trans_model; alpha = not NULL). The map is
-#   M_IJ = (K / G) [ (1 - alpha) C_IJ / Fbar + alpha n_I n_J / G ],   alpha n_I = cnw_I - (1 - alpha) phi_I / Fbar
-# C = walk cis, phi_I = its total over the copies of tile I, Fbar = its mean per copy-bp over the whole genome, G = copy-bp of the genome.
-# Only the shape of the cis kernel matters. alpha and K are fixed across karyotypes. Depth is per copy-bp: K / G = contact_ends_per_bp_1x x depth.
+# Fixed background fraction model (2026-11-25; derivation and notation: ~/public_html/reports/balanced_trans_model; alpha = not NULL). The map is
+#   M_IJ = K [ (1 - alpha) c_IJ + alpha p_I p_J ],   alpha p_I = w_I / G - (1 - alpha) f_I
+# alpha = background fraction, K = contact ends, w_I = copy-bp of tile I (cnw), G = copy-bp of the genome, c_IJ = cis share of the pair, f_I = share of
+# all cis ends. In the code: C = walk cis map (kernel, >= 10 kb), phi_I = its total over the copies of tile I, E = cis per copy-bp below 10 kb
+# (.conserve_adjacent()), Gc = all cis ends of the genome (cis + E G), so c_IJ = C_IJ / Gc, f_I = (phi_I + E w_I) / Gc, ap_I = alpha p_I.
+# The map is assembled as s [C_IJ + ap_I ap_J / Q] with s = K (1 - alpha) / Gc and Q = alpha (1 - alpha) / Gc (.alpha_weights(); kinf's
+# _alpha_trans() returns the same s, Q, ap). Only the shape of the cis kernel matters. alpha and K are fixed across karyotypes. Depth is per copy-bp: K / G = contact_ends_per_bp_1x x depth.
 
-# contact ends per copy-bp at depth 1 (10 kb tiles, own tile left out) of GM12878, and its trans fraction (estimated 2026-11-25, iraj_blog.R)
+# contact ends per copy-bp at depth 1 (10 kb tiles, own tile left out) of GM12878, and its background fraction (estimated 2026-11-25, iraj_blog.R)
 contact_ends_per_bp_1x = 0.004590656
-alpha_gm12878 = 0.325  # default trans fraction of simulations and of failed fits
+alpha_gm12878 = 0.325  # default background fraction of simulations and of failed fits
 
 # alpha argument of the simulators -> number, or NULL = the previous model (trans.ratio / conserve). Default option fastKar.alpha (FALSE: previous
 # model), else alpha_gm12878; a default gives way to trans.ratio != 1, conserve = FALSE and the long-read models
@@ -141,7 +144,7 @@ alpha_gm12878 = 0.325  # default trans fraction of simulations and of failed fit
     if (is.null(alpha) || isFALSE(alpha)) return(NULL)
     if (trans.ratio != 1 || !isTRUE(conserve) || model != 0){
         if (default) return(NULL)
-        stop('alpha (fixed trans fraction model) needs model = 0 and no trans.ratio / conserve = FALSE')
+        stop('alpha (fixed background fraction model) needs model = 0 and no trans.ratio / conserve = FALSE')
     }
     alpha
 }
@@ -154,21 +157,23 @@ alpha_gm12878 = 0.325  # default trans fraction of simulations and of failed fit
     2 * distance_density(h) * h / (ka$slope + 2)  # power law below the first knot
 }
 
-#' Amplitude and trans weights of the fixed trans fraction model
+#' Scale and background weights of the fixed background fraction model (notation of the derivation page)
 #'
-#' @param phi,cnw per-tile cis contacts and copy-bp; width tile widths; cis, G whole-genome totals (.walk_cis())
-#' @param alpha trans fraction of all contacts, in (0, 1)
-#' @param E cis per copy-bp added to phi and cis (.conserve_adjacent())
-#' @return list(amp = cis amplitude per unit depth 1 (fastKar's depth, 2 copies); rho, B = the trans density and per-tile weight of
-#'   forward_assemble_cpp(), amp rho B_I B_J w_I w_J = (K / G) alpha n_I n_J / G; n, Fbar)
+#' @param phi,w per-tile cis contacts (kernel, >= 10 kb) and copy-bp w_I; cis, G whole-genome totals (.walk_cis())
+#' @param alpha background fraction of all contacts, in (0, 1)
+#' @param E cis per copy-bp below 10 kb, added to phi and cis (.conserve_adjacent())
+#' @return list(s = K (1 - alpha) / Gc per unit depth (fastKar's depth, 2 copies): the scale of the walk cis map C, s C_IJ = K (1 - alpha) c_IJ;
+#'   Q = alpha (1 - alpha) / Gc, so that s ap_I ap_J / Q = K alpha p_I p_J; ap = alpha p_I; f = f_I; Gc = all cis ends of the genome).
+#'   forward_assemble_cpp() takes the background as rho = 1 / Q and per-bp weights ap / width.
 #' @noRd
-.alpha_weights = function(phi, cnw, width, cis, G, alpha, E = .conserve_adjacent()){
+.alpha_weights = function(phi, w, cis, G, alpha, E = .conserve_adjacent()){
     if (!is.numeric(alpha) || length(alpha) != 1 || !is.finite(alpha) || alpha <= 0 || alpha >= 1) stop('alpha must be a single number in (0, 1)')
-    Fbar = cis / G + E
-    n = (cnw - (1 - alpha) * (phi + E * cnw) / Fbar) / alpha
-    if (any(n < -1e-9 * cnw)) stop(structure(class = c('negative_trans', 'error', 'condition'), list(call = NULL, message = paste0(sum(n < -1e-9 * cnw),
-        ' tiles have negative trans contacts at alpha = ', signif(alpha, 3), ': this karyotype is not possible at this trans fraction'))))
-    list(amp = contact_ends_per_bp_1x * (1 - alpha) / Fbar, rho = alpha * Fbar / ((1 - alpha) * G), B = n / width, n = n, Fbar = Fbar)
+    Gc = cis + E * G
+    f = (phi + E * w) / Gc
+    ap = w / G - (1 - alpha) * f
+    if (any(ap < -1e-9 * w / G)) stop(structure(class = c('negative_trans', 'error', 'condition'), list(call = NULL, message = paste0(sum(ap < -1e-9 * w / G),
+        ' tiles have negative background contacts at alpha = ', signif(alpha, 3), ': this karyotype is not possible at this background fraction'))))
+    list(s = contact_ends_per_bp_1x * G * (1 - alpha) / Gc, Q = alpha * (1 - alpha) / Gc, ap = ap, f = f, Gc = Gc)
 }
 
 #' Contribution of the genome outside a graph's nodes to D S^2 of the conserved trans term
@@ -204,7 +209,7 @@ reference_trans_weights = function(tiled.target, seqlengths = NULL, trans.ratio 
         (tiled.target$width * m$D * m$S_ref)
 }
 
-# ---- estimation: depth and trans ratio of the previous model (estimate.depthratio()), depth and trans fraction of the fixed trans fraction model (estimate.alpha())
+# ---- estimation: depth and trans ratio of the previous model (estimate.depthratio()), depth and background fraction of the fixed background fraction model (estimate.alpha())
 
 #' Hi-C depth from total off-diagonal contacts per unit of genomic content
 #'
@@ -479,12 +484,16 @@ estimate.depthratio = function(hic, gg = NULL, mask = NULL, ploidy = 2, purity =
     out
 }
 
-# Library parameters of the fixed trans fraction model (R/conserve.R; derivation ~/public_html/reports/balanced_trans_model, section 5):
-# alpha = trans fraction of all contacts, K = total contact ends (10 kb tiles, own tile left out), from a raw map and a genome graph.
-# Conservation runs over the whole genome; only pixels between kept 10 kb bins (less than half masked) are observed. With s = copy-bp / G, f =
-# cis of the copies relative to the genome mean, S = observed ends, T = ends between quiet bins of different chromosomes:
-#   (T / S) (alpha (1 - alpha) v_cis + [V0 - (1 - alpha) V1]^2) = D0 - 2 (1 - alpha) D1 + (1 - alpha)^2 D2 + alpha (1 - alpha) l,
-# larger root; K = S / v. f, l, v_cis, V1 come from one random karyotype (median over seeds). Only the shape of the kernel is used.
+# Library parameters of the fixed background fraction model (derivation and notation: ~/public_html/reports/balanced_trans_model, section 5):
+# alpha = background fraction of all contacts, K = total contact ends (10 kb tiles, own tile left out), from a raw map and a genome graph.
+# Conservation runs over the whole genome; only pixels between kept (visible) 10 kb bins (less than half masked) are observed. Per bin I:
+# w = w_I / G (copy-bp share of the genome), f = f_I (share of all cis ends). S = observed ends (pixel set P_v: kept I != J), T = ends between
+# quiet bins of different chromosomes (P_t). For x in {v, t}: x_cis = sum over P_x of c_IJ; x_0, x_1, x_2 = sums over P_x of w_I w_J, w_I f_J, f_I f_J;
+#   x(alpha) = (1 - alpha) x_cis + [x_0 - 2 (1 - alpha) x_1 + (1 - alpha)^2 x_2] / alpha                                     (eq. 9)
+# alpha = the larger root of T v(alpha) = S t(alpha) (eq. 10), K = S / v(alpha). Approximations: v_0, v_1, v_2 include the diagonal I = J (they
+# factorise: (sum w)^2, sum w sum f, (sum f)^2 over kept bins); v_cis uses the kept share of each bin's cis along its reference chromosome
+# (.visible_cis()); w and f are computed on tiles of size tile (1 Mb) and spread uniformly over their 10 kb bins; t_cis comes from a simulated cis map.
+# f, c and t_cis come from one random karyotype (median over seeds). Only the shape of the kernel is used.
 
 # 10 kb bins of a map: chr (no prefix), start, end, keep (chr1-22 + X, < half masked)
 .map_bins = function(hic, mask, chrs, res = 1e4){
@@ -532,7 +541,7 @@ estimate.depthratio = function(hic, gg = NULL, mask = NULL, ploidy = 2, purity =
     list(S = S, T = Tq)
 }
 
-# per 10 kb bin: share of its cis (reference chromosome) whose partner bin is kept
+# per 10 kb bin: share of its cis (along its reference chromosome) whose partner bin is kept; v_cis = sum over kept bins of f vr
 .visible_cis = function(b, res = 1e4){
     ka = forward_kernel_args(0)
     b[, {
@@ -544,41 +553,50 @@ estimate.depthratio = function(hic, gg = NULL, mask = NULL, ploidy = 2, purity =
     }, by = chr]
 }
 
-# alpha from the pieces of one karyotype: both roots of the quadratic
-.alpha_root = function(t, p){
-    g = function(x) t * (x * (1 - x) * p$vcis + (p$V0 - (1 - x) * p$V1)^2) - (p$D0 - 2 * (1 - x) * p$D1 + (1 - x)^2 * p$D2 + x * (1 - x) * p$l)
-    C = g(0); A = (g(1) + g(-1)) / 2 - C; B = (g(1) - g(-1)) / 2; disc = B^2 - 4 * A * C
+# x(alpha) of eq. 9 for x in {v, t}
+.x_alpha = function(al, x0, x1, x2, xcis) (1 - al) * xcis + (x0 - 2 * (1 - al) * x1 + (1 - al)^2 * x2) / al
+.visible_share = function(al, p) .x_alpha(al, p$v0, p$v1, p$v2, p$vcis)
+
+# alpha from the pieces of one karyotype: both roots of eq. 10 (divided by S), TS = T / S
+.alpha_root = function(TS, p){
+    A = TS * (p$v2 - p$vcis) - (p$t2 - p$tcis)
+    B = TS * (p$vcis + 2 * p$v1 - 2 * p$v2) - (p$tcis + 2 * p$t1 - 2 * p$t2)
+    C = TS * (p$v0 - 2 * p$v1 + p$v2) - (p$t0 - 2 * p$t1 + p$t2)
+    disc = B^2 - 4 * A * C
     if (!is.finite(disc) || disc < 0) return(c(NA_real_, NA_real_))
     sort((-B + c(-1, 1) * sqrt(disc)) / (2 * A))
 }
-.visible_share = function(al, p) (1 - al) * p$vcis + (p$V0 - (1 - al) * p$V1)^2 / al
 
-# pieces of one karyotype: tl = 1 Mb tiles (chr, start, end, s = copy-bp share of G, f, width), b = 10 kb bins; l = share of cis between quiet bins of different chromosomes
-.alpha_pieces = function(tl, b, l){
+# pieces of one karyotype: tl = 1 Mb tiles (chr, start, end, width, w = w_I / G, f = f_I), b = 10 kb bins (keep, quiet, vr); tcis = t_cis.
+# fmax = the largest f_I / (w_I / G) (cis relative to the genome mean; reported only)
+.alpha_pieces = function(tl, b, tcis){
     k = which(b$keep)
     o = GenomicRanges::findOverlaps(GenomicRanges::GRanges(b$chr[k], IRanges::IRanges(b$start[k], b$end[k])), GenomicRanges::GRanges(tl$chr, IRanges::IRanges(tl$start, tl$end)))
     i = k[S4Vectors::queryHits(o)]; j = S4Vectors::subjectHits(o)
-    e = data.table(c = b$chr[i], q = b$quiet[i], vr = b$vr[i], s = tl$s[j] * (pmin(b$end[i], tl$end[j]) - pmax(b$start[i], tl$start[j]) + 1) / tl$width[j], f = tl$f[j])
-    d = e[q == TRUE, .(a = sum(s), b = sum(s * f)), by = c]
-    list(V0 = e[, sum(s)], V1 = e[, sum(s * f)], vcis = e[, sum(s * f * vr)], D0 = sum(d$a)^2 - sum(d$a^2), D1 = sum(d$a) * sum(d$b) - sum(d$a * d$b),
-         D2 = sum(d$b)^2 - sum(d$b^2), l = l, fmax = tl[s > 0, max(f)])
+    ov = (pmin(b$end[i], tl$end[j]) - pmax(b$start[i], tl$start[j]) + 1) / tl$width[j]
+    e = data.table(c = b$chr[i], q = b$quiet[i], vr = b$vr[i], w = tl$w[j] * ov, f = tl$f[j] * ov)
+    d = e[q == TRUE, .(w = sum(w), f = sum(f)), by = c]
+    pairs = function(x, y) sum(x) * sum(y) - sum(x * y)  # ordered pairs of bins on different chromosomes
+    W = e[, sum(w)]; Fv = e[, sum(f)]
+    list(v0 = W^2, v1 = W * Fv, v2 = Fv^2, vcis = e[, sum(f * vr)], t0 = pairs(d$w, d$w), t1 = pairs(d$w, d$f), t2 = pairs(d$f, d$f), tcis = tcis,
+         fmax = tl[w > 0, max(f / w)])
 }
 
-# tiles of one random karyotype (gw) and its inter-chromosomal cis share between quiet bins
+# 1 Mb tiles of one random karyotype (gw): w = w_I / G, f = f_I; and t_cis, the cis share between quiet bins of different chromosomes
 .alpha_karyotype = function(gw, pp, ppq, qw, E){
-    x = .walk_cis(gw, pp$tiled.target, pp$widthdt); tt = pp$tiled.target; Fbar = x$cis / x$G + E
+    x = .walk_cis(gw, pp$tiled.target, pp$widthdt); tt = pp$tiled.target; Gc = x$cis + E * x$G  # all cis ends of the genome
     out = is.na(tt$node.id)  # outside the graph's nodes: 2 reference copies, as in G
     if (any(out)){
         x$cnw[out] = 2 * tt$width[out]
         x$phi[out] = 2 * .conserve_refint(conserve_model(), tt$start[out] - 1, tt$end[out], .conserve_lengths(tt$seqnames[out], GenomeInfoDb::seqlengths(gw$graph$gr), tt$end[out]))
     }
-    tl = tt[, .(chr = sub('^chr', '', as.character(seqnames)), start, end, width, s = x$cnw / x$G, f = ifelse(x$cnw > 0, (x$phi / x$cnw + E) / Fbar, 0))]
+    tl = tt[, .(chr = sub('^chr', '', as.character(seqnames)), start, end, width, w = x$cnw / x$G, f = ifelse(x$cnw > 0, (x$phi + E * x$cnw) / Gc, 0))]
     sim = forward_simulate(gw, depth = 2, prepped = ppq, if.interchr = FALSE, gm.out = FALSE, alpha = NULL)  # haploid depth 1: walk cis C
     ch = sub('^chr', '', as.character(sim$gr$seqnames)); d = sim$dat[ch[i] != ch[j]]
-    list(tl = tl, G = x$G, l = 2 * sum(d$value * qw[d$i] * qw[d$j]) / (x$G * Fbar))
+    list(tl = tl, G = x$G, tcis = 2 * sum(d$value * qw[d$i] * qw[d$j]) / Gc)
 }
 
-#' Trans fraction and depth of a library under the fixed trans fraction model
+#' Background fraction and depth of a library under the fixed background fraction model
 #'
 #' @param hic .hic or .mcool path (raw counts; 10 kb resolution needed)
 #' @param gg gGraph with node CN (same build as hic); NULL: a diploid reference genome
@@ -586,11 +604,12 @@ estimate.depthratio = function(hic, gg = NULL, mask = NULL, ploidy = 2, purity =
 #' @param seeds one random karyotype per seed; alpha = the median of their fits
 #' @param n_min fewest Mb of quiet bins (kept, modal CN, > 5 Mb from any ALT junction, loose end or chromosome end) for a fit
 #' @param chrs chromosomes used
-#' @param alpha a given trans fraction: only the depth is estimated (at that alpha)
+#' @param alpha a given background fraction: only the depth is estimated (at that alpha)
+#' @param tile size of the reference tiles on which w and f are computed and spread uniformly over their 10 kb bins (t_cis stays on 1 Mb tiles)
 #' @return list(alpha, depth (per copy-bp, GM12878 units: K / G = contact_ends_per_bp_1x x depth), K, G, v, converged, reason, S, T, modal_cn,
 #'   quiet_mb, per.seed = data.table of every fit). A failed fit gives alpha_gm12878 with a warning; K and depth then use it.
 #' @export
-estimate.alpha = function(hic, gg = NULL, mask = NULL, seeds = 42:44, n_min = 100, chrs = as.character(c(1:22, 'X')), alpha = NULL){
+estimate.alpha = function(hic, gg = NULL, mask = NULL, seeds = 42:44, n_min = 100, chrs = as.character(c(1:22, 'X')), alpha = NULL, tile = 1e6){
     rs = get0('.Random.seed', .GlobalEnv)
     on.exit(if (is.null(rs)) suppressWarnings(rm('.Random.seed', envir = .GlobalEnv)) else assign('.Random.seed', rs, .GlobalEnv))
     nochr = function(g) GenomicRanges::GRanges(sub('^chr', '', as.character(GenomicRanges::seqnames(g))), IRanges::ranges(g))
@@ -615,11 +634,11 @@ estimate.alpha = function(hic, gg = NULL, mask = NULL, seeds = 42:44, n_min = 10
     qmb = b[quiet == TRUE, sum(end - start + 1)] / 1e6
     ends = .map_ends(hic, b, chrs)
     kar = if (is.null(gg)){
-        tl = b[chr %in% chrs, .(start = min(start), end = max(end)), by = .(chr, k = (start - 1) %/% 1e6)]
+        tl = b[chr %in% chrs, .(start = min(start), end = max(end)), by = .(chr, k = (start - 1) %/% tile)]
         L = b[chr %in% chrs, .(L = max(end)), by = chr]; tl[L, on = 'chr', L := i.L]; tl[, width := end - start + 1]
         phi = .conserve_refint(m, tl$start - 1, tl$end, tl$L) + E * tl$width; G = 2 * sum(tl$width)
-        tl[, `:=`(s = 2 * width / G, f = phi / width / (sum(phi) / sum(width)))]
-        list(list(tl = tl, G = G, l = 0))
+        tl[, `:=`(w = 2 * width / G, f = phi / sum(phi))]
+        list(list(tl = tl, G = G, tcis = 0))
     } else {
         pre = if (any(grepl('^chr', as.character(GenomicRanges::seqnames(gg$nodes$gr))))) 'chr' else ''
         gr = function(d) GenomicRanges::reduce(GenomicRanges::GRanges(paste0(pre, d$chr), IRanges::IRanges(d$start, d$end)))
@@ -627,7 +646,7 @@ estimate.alpha = function(hic, gg = NULL, mask = NULL, seeds = 42:44, n_min = 10
         lapply(seeds, function(s){
             set.seed(s); gw = sample.gwalks(gg, N = 1, verbose = FALSE)[[1]]
             if (is.null(pp)){
-                pp <<- prep_for_sim(gw, gr(b[chr %in% chrs]), 1e6)
+                pp <<- prep_for_sim(gw, gr(b[chr %in% chrs]), tile)
                 qq = qr[S4Vectors::queryHits(GenomicRanges::findOverlaps(qr, ngr[ncn %in% mcn]))]
                 qq = GenomicRanges::intersect(GenomicRanges::reduce(qq), GenomicRanges::reduce(ngr[ncn %in% mcn]))
                 ppq <<- prep_for_sim(gw, GenomicRanges::GRanges(paste0(pre, as.character(GenomicRanges::seqnames(qq))), IRanges::ranges(qq)), 1e6)
@@ -639,19 +658,19 @@ estimate.alpha = function(hic, gg = NULL, mask = NULL, seeds = 42:44, n_min = 10
         })
     }
     per = data.table::rbindlist(lapply(seq_along(kar), function(k){
-        p = .alpha_pieces(kar[[k]]$tl, b, kar[[k]]$l); a = .alpha_root(ends$T / ends$S, p)[2]
-        data.table(seed = if (is.null(gg)) NA_integer_ else seeds[k], alpha = a, v = .visible_share(a, p), v_gm = .visible_share(alpha_gm12878, p), G = kar[[k]]$G, l = p$l, vcis = p$vcis,
-                   b_quiet = (1 - (1 - a) * p$D1 / p$D0) / a, b_min = (1 - (1 - a) * p$fmax) / a)
+        p = .alpha_pieces(kar[[k]]$tl, b, kar[[k]]$tcis); a = .alpha_root(ends$T / ends$S, p)[2]
+        data.table(seed = if (is.null(gg)) NA_integer_ else seeds[k], alpha = a, v = .visible_share(a, p), v_gm = .visible_share(alpha_gm12878, p), G = kar[[k]]$G, tcis = p$tcis, vcis = p$vcis,
+                   b_quiet = (1 - (1 - a) * p$t1 / p$t0) / a, b_min = (1 - (1 - a) * p$fmax) / a)
     }))
     reason = if (qmb < n_min) sprintf('only %.0f Mb of quiet modal-CN bins (< %g)', qmb, n_min) else if (!is.finite(ends$T / ends$S) || ends$T <= 0) 'no contacts between quiet bins' else
              if (!any(is.finite(per$alpha) & per$alpha > 0 & per$alpha < 1)) 'no solution in (0, 1)' else ''
     if (!is.null(alpha)){
-        v = stats::median(vapply(seq_along(kar), function(k) .visible_share(alpha, .alpha_pieces(kar[[k]]$tl, b, kar[[k]]$l)), 0)); reason = 'alpha given'
+        v = stats::median(vapply(seq_along(kar), function(k) .visible_share(alpha, .alpha_pieces(kar[[k]]$tl, b, kar[[k]]$tcis)), 0)); reason = 'alpha given'
         K = ends$S / v; G = per$G[1]
         return(list(alpha = alpha, depth = K / G / contact_ends_per_bp_1x, K = K, G = G, v = v, converged = FALSE, reason = reason, S = ends$S, T = ends$T, modal_cn = mcn, quiet_mb = qmb, per.seed = per[, v_gm := NULL][]))
     }
     if (nzchar(reason)){
-        warning('trans fraction not fitted (', reason, '): alpha = ', alpha_gm12878, call. = FALSE)
+        warning('background fraction not fitted (', reason, '): alpha = ', alpha_gm12878, call. = FALSE)
         alpha = alpha_gm12878; v = stats::median(per$v_gm)
     } else { ok = is.finite(per$alpha) & per$alpha > 0 & per$alpha < 1; alpha = stats::median(per$alpha[ok]); v = stats::median(per$v[ok]) }
     K = ends$S / v; G = per$G[1]

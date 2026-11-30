@@ -34,7 +34,7 @@ test_that('conserve: total contacts per copy-bp are the same in every simulated 
     expect_lt(max(abs(rel[-ends])), 1e-10)
 })
 
-## fixed trans fraction model (alpha)
+## fixed background fraction model (alpha)
 alpha_toy = function() {
     nodes = GenomicRanges::GRanges(c('1', '1', '1', '2', '2'), IRanges::IRanges(c(1, 2e6 + 1, 3e6 + 1, 1, 1e6 + 1), c(2e6, 3e6, 5e6, 1e6, 3e6)), seqlengths = c('1' = 5e6, '2' = 3e6))
     edges = data.table(n1 = c(1, 2, 2, 4, 1, 4), n1.side = 'right', n2 = c(2, 3, 2, 5, 5, 2), n2.side = 'left')
@@ -43,26 +43,25 @@ alpha_toy = function() {
     gw$set(cn = c(1, 5, 1, 1, 1)); gw
 }
 
-test_that('alpha: 10 kb row sums are K CN w / G (circle and translocation), and negative trans is an error', {
+test_that('alpha: 10 kb row sums are K CN w / G (circle and translocation), and negative background is an error', {
     gw = alpha_toy(); pp = prep_for_sim(gw, gw$graph$footprint, 1e4); tt = pp$tiled.target; n = nrow(tt)
     for (al in c(0.2, 0.6)) {
         d = simulate_walks(gw, tt, pp$widthdt, gm.out = FALSE, depth = 1, alpha = al)$dat  # haploid depth 1 = depth 2
-        x = .walk_cis(gw, tt, pp$widthdt); aw = .alpha_weights(x$phi, x$cnw, tt$width, x$cis, x$G, al)
+        x = .walk_cis(gw, tt, pp$widthdt); aw = .alpha_weights(x$phi, x$cnw, x$cis, x$G, al)
         kG = 2 * contact_ends_per_bp_1x
-        v = row_totals(d[i != j], n) + kG * al * aw$n * (x$G - sum(aw$n) + aw$n) / x$G   # + trans to the rest of the genome
+        v = row_totals(d[i != j], n) + kG * x$G * aw$ap * (1 - (sum(aw$ap) - aw$ap) / al)   # + background to the rest of the genome: K ap_I (1 - sum_{J != I} p_J)
         rel = abs(v / (kG * x$cnw) - 1)
         expect_lt(stats::quantile(rel, 0.98), 1e-4)  # walk-end tiles have half the adjacent-tile contacts
         expect_lt(max(rel), 0.03)
     }
-    expect_error(.alpha_weights(2, 1, 1, 100, 100, 0.1), class = 'negative_trans')
+    expect_error(.alpha_weights(2, 1, 100, 100, 0.1), class = 'negative_trans')
 })
 
 test_that('alpha: without the adjacent-tile term the model equals the trans.ratio model at matched parameters', {
     gw = alpha_toy(); pp = prep_for_sim(gw, gw$graph$footprint, 1e5); x = .walk_cis(gw, pp$tiled.target, pp$widthdt)
-    kap = conserve_model(0.5)$K; al = 1 - x$cis / x$G / kap; aw = .alpha_weights(x$phi, x$cnw, pp$tiled.target$width, x$cis, x$G, al, E = 0)
+    kap = conserve_model(0.5)$K; al = 1 - x$cis / x$G / kap; aw = .alpha_weights(x$phi, x$cnw, x$cis, x$G, al, E = 0)
     a = simulate_walks(gw, pp$tiled.target, pp$widthdt, gm.out = FALSE, depth = 1.5, trans.ratio = 0.5)$dat
     acc = simulate_walks(gw, pp$tiled.target, pp$widthdt, gm.out = FALSE, depth = 1, if.interchr = FALSE, alpha = NULL)$dat$value
-    w = pp$tiled.target$width
-    amp = 1.5 * kap / contact_ends_per_bp_1x * aw$amp
-    expect_equal(amp * (acc + aw$rho * w[a$i] * w[a$j] * aw$B[a$i] * aw$B[a$j]), a$value, tolerance = 1e-12)
+    amp = 1.5 * kap / contact_ends_per_bp_1x * aw$s
+    expect_equal(amp * (acc + aw$ap[a$i] * aw$ap[a$j] / aw$Q), a$value, tolerance = 1e-12)
 })

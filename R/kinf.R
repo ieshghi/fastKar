@@ -339,7 +339,7 @@ kinf_check = function(python = NULL, backend = c('local', 'slurm'), device = c('
 }
 
 # observed map, depth and trans model for kinf: an .mcool path is read at the finest resolution <= pix.size on target_region.
-# Fixed trans fraction model (default; trans.ratio NULL and conserve): alpha and depth from estimate.alpha() where NULL (alpha given, depth NULL:
+# Fixed background fraction model (default; trans.ratio NULL and conserve): alpha and depth from estimate.alpha() where NULL (alpha given, depth NULL:
 # depth at that alpha). Previous model (trans.ratio given, or alpha FALSE, or conserve FALSE): depth and trans.ratio as before
 # (estimate.depthratio()). A gMatrix needs depth. Returns list(hic, depth, trans.ratio, alpha = NULL for the previous model)
 .kinf_read_hic = function(hic, gg, pix.size, target_region, depth = NULL, ploidy = 2, verbose = TRUE, trans.ratio = NULL,
@@ -467,7 +467,7 @@ temp.calibrate = function(gg, hic, pix.size = 1e6, target.region = NULL, n_moves
 #' @param python kinf interpreter (default kinf_python()).
 #' @param trans.ratio previous model only: library trans ratio (as forward_simulate()). Giving it selects the previous model (fitted with the depth
 #'   by estimate.depthratio() when depth is NULL). Recorded in summary.
-#' @param alpha trans fraction of the fixed trans fraction model (the default model): NULL = estimate.alpha() (with the depth, when depth is NULL; else
+#' @param alpha background fraction of the fixed background fraction model (the default model): NULL = estimate.alpha() (with the depth, when depth is NULL; else
 #'   0.325), a number = that, FALSE = the previous model. Recorded in summary.
 #' @return list(gw = gWalk on gg, summary = list from summary.json, trace = data.table of the search curve
 #'   (best and per-rung NLL per block), workdir); with topk > 1 also kars (list of gWalks, best first) and nlls;
