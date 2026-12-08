@@ -68,6 +68,7 @@ def main():
     if a.device == 'cpu':
         os.environ['JAX_PLATFORMS'] = 'cpu'
     os.environ.setdefault('XLA_PYTHON_CLIENT_PREALLOCATE', 'false')  # don't grab 75% of a shared GPU
+    os.environ.setdefault('XLA_PYTHON_CLIENT_MEM_FRACTION', '0.95')  # without it JAX caps at 75% of the card even unpreallocated (OOM, 100 kb, ~9500 bins)
     import problem as pr, optimize as opt  # problem caps the CPUs on import, before the JAX backend starts
     import jax; jax.config.update('jax_enable_x64', True)
     import numpy as np

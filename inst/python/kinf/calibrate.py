@@ -6,6 +6,7 @@ usage: python calibrate.py PROBLEM OUT.tsv N SEED CONSERVE(0/1) DIAG(0/1)
 """
 import os, sys
 os.environ.setdefault('XLA_PYTHON_CLIENT_PREALLOCATE', 'false')
+os.environ.setdefault('XLA_PYTHON_CLIENT_MEM_FRACTION', '0.95')  # without it JAX caps at 75% of the card even unpreallocated (OOM, 100 kb, ~9500 bins)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import problem as pr  # caps the CPUs on import, before the JAX backend starts
 import jax; jax.config.update('jax_enable_x64', True)
