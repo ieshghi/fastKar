@@ -745,12 +745,16 @@ load_event <- function(pr, eid, prdt){
 #' @param PAD (default = 50) bp tolerance for ALT-junction-spanning reads
 #' @param seed (default = NULL) if not NULL, set.seed(seed) right before the sampled-read null
 #' distribution
+#' @param support.th (default = 1e-12) probability above which a word counts as produced by a
+#' karyotype; words a karyotype does not produce only get the background pseudocount (1e-10
+#' counts, i.e. ~1e-16 after normalising)
 #' @return one-row data.table of scalar summaries (comp.llr, samp.* means/sds, error_rate, N.mapped,
-#' ...)
+#' ...); N.mapped = number of observed reads whose word karyotype a or b produces (probability >
+#' support.th), the size of each sampled read set
 #' @author Andrew Ma
 #' @export
 compare_kars_data <- function(pr, eid, prdt, rank.a = 1, rank.b = -1,
-	OUTDIR, NSAMP = 1000, PAD = 50, seed = NULL) {
+	OUTDIR, NSAMP = 1000, PAD = 50, seed = NULL, support.th = 1e-12) {
 	# Note: NSAMP and PAD here are defaults for the sampled-read LLR distribution and the
 	# ALT-junction-spanning read selection
 	# (They are distinct from the $nsamp and $pad specified in the config)
@@ -815,8 +819,8 @@ compare_kars_data <- function(pr, eid, prdt, rank.a = 1, rank.b = -1,
 	}
 
 	## ------------------------- sampled read null distributions ---------------------------- ##
-	# number of reads that actually mapped to the disjoin graph (choose from kar a)
-	N.mapped <- e$e.ll.dt$observed[ia] - e$e.ll.dt$unmapped[ia]
+	# observed reads whose word kar a or kar b produces (rest have background probability only)
+	N.mapped <- sum((p > support.th | q > support.th)[unlist(e$map$words)])
 	message("sampling ", NSAMP, " read sets of size ", N.mapped, "...")
 	ll <- function(s) c(a = sum(log(p[s])), b = sum(log(q[s])))
 	if (!is.null(seed)) set.seed(seed)
