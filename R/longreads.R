@@ -6,6 +6,7 @@
 
 #' @importFrom data.table fifelse rleid fwrite data.table setkeyv
 #' @importFrom GenomicAlignments explodeCigarOps explodeCigarOpLengths cigarWidthAlongQuerySpace
+#' @importFrom GenomicAlignments cigarWidthAlongReferenceSpace
 #' @importFrom GenomicRanges granges
 #' @importFrom IRanges ranges `ranges<-` nearest distance
 #' @importFrom S4Vectors `mcols<-` values `values<-` split
@@ -21,12 +22,17 @@ NULL
 #' @title smooth.cigar
 #'
 #' @description
-#' makes a smoothed cigar by removing I's and converting D's to M's, all w/in a certain width
-#' threshold
+#' makes a smoothed cigar: every run of M/=/X ops and of I/D ops of at most `smooth.thresh` bp
+#' becomes one M op spanning the run's REFERENCE length (M + D). Small insertions are dropped and
+#' small deletions become M, so the alignment's reference span (and hence the reference coordinates
+#' downstream, e.g. in [alignments2gw()], whose gChain::cgChain takes each alignment's reference
+#' width from its cigar) is preserved exactly. The query length of the cigar then differs from
+#' `qwidth` by (small D - small I); only read-internal ordering uses query coordinates. Larger I/D
+#' and all other ops are kept as they are.
 #'
 #' @param alignments (default = NULL) GRanges or GRangesList of pooled reads
-#' @param smooth.thresh (default = 50) integer for largest deletion size to smooth
-#' @return GRanges or GRangesList of pooled reads with smoothed cigar strings
+#' @param smooth.thresh (default = 50) integer for largest insertion/deletion size to smooth
+#' @return GRanges of pooled reads with smoothed cigar strings (a GRangesList input is unlisted)
 #' @author Andrew Ma
 #' @export
 smooth.cigar = function(alignments = NULL, smooth.thresh = 50){
@@ -42,7 +48,7 @@ smooth.cigar = function(alignments = NULL, smooth.thresh = 50){
 	cigars.dt <- mcols(alignments) %>% as.data.table() %>% .[, .(qname, cigar, flag)]
 
 	# cigar editing: merge I's and D's into M's if they are below a certain threshold; preserves
-	# cigar query lens and qwidth
+	# the reference span
 	ops <- data.table(
 		listid = dunlist(explodeCigarOps(cigars.dt$cigar))$listid,
 		c.str  = as.character(dunlist(explodeCigarOps(cigars.dt$cigar))$V1),
@@ -50,10 +56,11 @@ smooth.cigar = function(alignments = NULL, smooth.thresh = 50){
 
 	ops[, mergeable := c.str %in% c("M","=","X") |
 		(c.str %in% c("I","D") & c.len <= smooth.thresh)]
-	ops[, qlen := fifelse(c.str %in% c("M","=","X","I"), c.len, 0L)]
+	# reference-consuming length
+	ops[, rlen := fifelse(c.str %in% c("M","=","X","D"), c.len, 0L)]
 	ops[, run  := rleid(mergeable), by = listid]
 
-	new <- ops[, if (mergeable[1L]) .(c.str = "M", c.len = sum(qlen))
+	new <- ops[, if (mergeable[1L]) .(c.str = "M", c.len = sum(rlen))
 		else               .(c.str = c.str, c.len = c.len),
 		by = .(listid, run)][c.len > 0L]
 
@@ -61,7 +68,8 @@ smooth.cigar = function(alignments = NULL, smooth.thresh = 50){
 	new.cigar <- agg$cigar[match(seq_len(nrow(cigars.dt)), agg$listid)]
 
 	stopifnot(!anyNA(new.cigar))
-	stopifnot(all(cigarWidthAlongQuerySpace(new.cigar) == mcols(alignments)$qwidth))
+	stopifnot(all(cigarWidthAlongReferenceSpace(new.cigar) ==
+		cigarWidthAlongReferenceSpace(cigars.dt$cigar)))
 
 	# re-map back to alignments
 	new.alignments <- copy(alignments)
