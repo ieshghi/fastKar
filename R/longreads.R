@@ -312,10 +312,14 @@ map.fine <- function(gws, gg, minsize=0, return.gw = TRUE, cuts = NULL){
 #' (the end of segment k < K and the start of segment k > 1, in read orientation) defines a
 #' breakpoint in the `Junction$breakpoints` convention ('cut after'): a start-side end s gives
 #' s - 1, an end-side end e gives e. As in [jct.filter()], the breakpoint is matched to the nearest
-#' cut on the same sequence; if it lies within that cut's `snap.win` bp, the read end is moved onto
-#' the cut (start-side s -> cut + 1, end-side e -> cut). Cuts with `snap.win = NA` (read-derived
-#' novel cuts) never attract read ends. An end is left alone if moving it would empty the segment.
-#' Read ends that are not at a read junction are never moved.
+#' anchor cut on the same sequence (cuts with `snap.win = NA`, i.e. read-derived novel cuts, are
+#' left out of the search); if it lies within that anchor's `snap.win` bp, the read end is moved
+#' onto the cut (start-side s -> cut + 1, end-side e -> cut). An end is left alone if moving it
+#' would empty the segment. Read ends that are not at a read junction are never moved. Breakpoints
+#' that jct.filter absorbed into a precise anchor but lie more than `snap.win` bp from it (31-250
+#' bp by default) are deliberately not moved: they keep their partial node. The breakend side is
+#' not used, so of two anchors closer together than the window the nearer one wins even if it is
+#' on the wrong side.
 #'
 #' @param qq GRanges of coarse read segments (`grl.unlist(gws$grl)`: `grl.ix` = read, `grl.iix` =
 #' order in read)
@@ -375,12 +379,14 @@ snap_read_ends <- function(qq, cuts) {
 #' no anchors)
 #' @param e.gg event gGraph whose ALT junctions gave the anchors
 #' @param snap window (bp) for imprecise anchors, normally the `snap` used to build the cuts
-#' @param snap.precise (default = 30) window (bp) for precise anchors
+#' @param snap.precise (default = 30) window (bp) for precise anchors; must be <= snap
 #' @return `dis.bps` with logical column `precise` (NA for novel cuts) and integer column
 #' `snap.win`
 #' @author Andrew Ma
 #' @export
 read_snap_windows <- function(dis.bps, e.gg, snap, snap.precise = 30) {
+	# a wider precise window could carry a read end across a novel cut
+	stopifnot(snap.precise <= snap)
 	anc <- if (is.null(dis.bps$anchor)) rep(FALSE, length(dis.bps)) else
 		dis.bps$anchor %in% TRUE
 	prec <- rep(NA, length(dis.bps))

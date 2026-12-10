@@ -20,10 +20,14 @@ A read's segments are joined by read junctions. Each segment end that sits at su
 (the end of segment k < K and the start of segment k > 1, in read orientation) defines a
 breakpoint in the \code{Junction$breakpoints} convention ('cut after'): a start-side end s gives
 s - 1, an end-side end e gives e. As in \code{\link[=jct.filter]{jct.filter()}}, the breakpoint is matched to the nearest
-cut on the same sequence; if it lies within that cut's \code{snap.win} bp, the read end is moved onto
-the cut (start-side s -> cut + 1, end-side e -> cut). Cuts with \code{snap.win = NA} (read-derived
-novel cuts) never attract read ends. An end is left alone if moving it would empty the segment.
-Read ends that are not at a read junction are never moved.
+anchor cut on the same sequence (cuts with \code{snap.win = NA}, i.e. read-derived novel cuts, are
+left out of the search); if it lies within that anchor's \code{snap.win} bp, the read end is moved
+onto the cut (start-side s -> cut + 1, end-side e -> cut). An end is left alone if moving it
+would empty the segment. Read ends that are not at a read junction are never moved. Breakpoints
+that jct.filter absorbed into a precise anchor but lie more than \code{snap.win} bp from it (31-250
+bp by default) are deliberately not moved: they keep their partial node. The breakend side is
+not used, so of two anchors closer together than the window the nearer one wins even if it is
+on the wrong side.
 }
 \author{
 Andrew Ma
