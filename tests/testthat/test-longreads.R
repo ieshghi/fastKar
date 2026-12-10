@@ -448,3 +448,59 @@ test_that("build_events(mc.events=) keeps the input order and matches the sequen
 	expect_error(quiet(suppressWarnings(build_events(ev, NULL, cfg, mc.events = 2))), "failed")
 	expect_error(quiet(build_events(ev, NULL, cfg)), "boom")
 })
+
+test_that("score_others: snap.reads = FALSE maps raw reads; TRUE snaps onto the event's anchors (stored dis.bps w/o snap.win)", {
+	skip_if_no_loosefix()
+	d = withr::local_tempdir()
+	prdt = toy_store(d)
+	## the event: toy graph; read "s" enters chr1 1 bp before the '+' breakend 1:1000001 of ALT
+	## edge 5; read "n" has a junction far from every anchor (jct.cluster() fails on an empty
+	## set of novel breakpoints)
+	gg = toy_graph()
+	r = GenomicRanges::GRanges(c("2", "1", "1", "2", "1", "2"),
+		IRanges::IRanges(c(1500000, 1000000, 1200000, 1200000, 2300000, 100000),
+			c(2000000, 1500000, 1800000, 2600000, 2400000, 200000)),
+		strand = "+")
+	r$qname = c("s", "s", "r1", "r3", "n", "n")
+	gw = gGnome::gW(grl = S4Vectors::split(r, r$qname))
+	dj = quiet(disjoin_graph(gg, gw, snap = 250, pad = 50))
+	e.rs = r
+	e.rs$qwidth = 1000000L
+	saveRDS(list(e.rs = e.rs, e.gw = gw), prdt$read_gws)
+	# as stored before snap.win
+	saveRDS(list(e.dis = dj$e.dis, dis.bps = dj$dis.bps[, c("support", "anchor")]),
+		prdt$disjoin)
+	saveRDS(list(e.gg = gg,
+		e.gr = GenomicRanges::GRanges(c("1", "2"), IRanges::IRanges(1, 3e6))), prdt$event_g)
+	## a second pair whose complex graph is the same toy graph
+	pairs.dt = data.table(pair = c("P", "Q"),
+		complex = file.path(d, c("P_complex.rds", "Q_complex.rds")))
+	for (f in pairs.dt$complex) saveRDS(gg, f)
+	prdt = rbind(prdt, data.table::copy(prdt)[, pair := "Q"])
+	run = function(snap.reads, out) {
+		dir.create(out)
+		res = quiet(score_others("P", 1L, prdt, pairs.dt, PLOTDIR = out, OUTDIR = out,
+			N_WALKS = 5, seed = 1, snap.reads = snap.reads))
+		list(res = res, self.dis = readRDS(res$disgraph.path)[["P"]],
+			pd = readRDS(res$master.pdpath))
+	}
+	off = run(FALSE, file.path(d, "off"))
+	on = run(TRUE, file.path(d, "on"))
+	## the event's anchor cuts are node ends of the union partition
+	nd = off$self.dis$nodes$gr
+	anc = dj$dis.bps[dj$dis.bps$anchor %in% TRUE]
+	expect_true(all(paste(GenomicRanges::seqnames(anc), BiocGenerics::start(anc)) %in%
+		paste(GenomicRanges::seqnames(nd), BiocGenerics::end(nd))))
+	## FALSE: summary = scores of the unsnapped words (the old code path: map_reads without
+	## cuts)
+	sll = function(pd, w) unname(vapply(pd, function(p) sum(log(p[unlist(w)])), numeric(1)))
+	w.old = quiet(map_reads(gw, off$self.dis))$words
+	expect_equal(off$res$summary$sumloglik, sll(off$pd, w.old))
+	## TRUE: the split read loses its 1-bp node; the other reads are unchanged; summary = scores
+	## of the snapped words
+	w.new = quiet(map_reads(gw, on$self.dis,
+		dis.bps = read_snap_windows(dj$dis.bps, gg, 250, 30)))$words
+	expect_identical(base::lengths(strsplit(c(w.old$s, w.new$s), "\\|")), c(3L, 2L))
+	expect_identical(w.new[c("n", "r1", "r3")], w.old[c("n", "r1", "r3")])
+	expect_equal(on$res$summary$sumloglik, sll(on$pd, w.new))
+})

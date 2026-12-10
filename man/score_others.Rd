@@ -14,7 +14,10 @@ score_others(
   rank.self = 1,
   minsize = 0,
   N_WALKS = 100,
-  seed = 1
+  seed = 1,
+  snap = 250,
+  snap.precise = 30,
+  snap.reads = TRUE
 )
 }
 \arguments{
@@ -37,6 +40,17 @@ score_others(
 \item{N_WALKS}{(default = 100) karyotypes sampled per graph}
 
 \item{seed}{(default = 1) random seed}
+
+\item{snap}{(default = 250) read-end snapping window of the event's imprecise anchors; should be
+the \code{snap} the event was built with (see \code{\link[=read_snap_windows]{read_snap_windows()}})}
+
+\item{snap.precise}{(default = 30) read-end snapping window of the event's precise anchors}
+
+\item{snap.reads}{(default = TRUE) snap the junction-side read ends onto the event's own anchor
+cuts (\code{dis.bps} of the stored disjoin; windows recomputed with \code{\link[=read_snap_windows]{read_snap_windows()}}, so
+disjoins stored without \code{snap.win} work) before mapping the reads onto the union partition, as
+\code{\link[=map_reads]{map_reads()}} does in \code{\link[=build_event]{build_event()}}. FALSE maps the raw read coordinates (the behaviour before
+snapping existed).}
 }
 \value{
 list with \code{summary} (data.table), the saved file paths and \code{multi.kar.doc}

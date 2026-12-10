@@ -876,11 +876,20 @@ compare_kars_data <- function(pr, eid, prdt, rank.a = 1, rank.b = -1,
 #' @param minsize (default = 0) minimum node width
 #' @param N_WALKS (default = 100) karyotypes sampled per graph
 #' @param seed (default = 1) random seed
+#' @param snap (default = 250) read-end snapping window of the event's imprecise anchors; should be
+#' the `snap` the event was built with (see [read_snap_windows()])
+#' @param snap.precise (default = 30) read-end snapping window of the event's precise anchors
+#' @param snap.reads (default = TRUE) snap the junction-side read ends onto the event's own anchor
+#' cuts (`dis.bps` of the stored disjoin; windows recomputed with [read_snap_windows()], so
+#' disjoins stored without `snap.win` work) before mapping the reads onto the union partition, as
+#' [map_reads()] does in [build_event()]. FALSE maps the raw read coordinates (the behaviour before
+#' snapping existed).
 #' @return list with `summary` (data.table), the saved file paths and `multi.kar.doc`
 #' @author Andrew Ma
 #' @export
 score_others <- function(pr, eid, prdt, pairs.dt, PLOTDIR, OUTDIR,
-	rank.self = 1, minsize = 0, N_WALKS = 100, seed = 1){
+	rank.self = 1, minsize = 0, N_WALKS = 100, seed = 1,
+	snap = 250, snap.precise = 30, snap.reads = TRUE){
 	if (is.character(prdt)) prdt <- readRDS(prdt)  # accept path or table, as load_event does
 	e <- load_event(pr, eid, prdt)
 	others.prs <- setdiff(prdt$pair, pr)
@@ -917,7 +926,14 @@ score_others <- function(pr, eid, prdt, pairs.dt, PLOTDIR, OUTDIR,
 	staveRDS(master.dis, file = disgraph.path)  # save disjoined graphs
 
 	message("re-mapping reads onto union partition...")
-	map.u <- map_reads(e$e.gw, self.dis, minsize = minsize)
+	cuts <- NULL  # the event's own anchor cuts (all are node ends of self.dis)
+	if (isTRUE(snap.reads)) {
+		if (length(e$dis.bps)) cuts <- read_snap_windows(e$dis.bps, e$e.gg, snap = snap,
+			snap.precise = snap.precise)
+		else message("no stored event cuts (dis.bps): read ends not snapped")
+	}
+	map.u <- map_reads(e$e.gw, self.dis, minsize = minsize, dis.bps = cuts,
+		snap.reads = !is.null(cuts))
 	obs   <- unlist(map.u$words)
 
 	message("re-sampling + ranking self karyotypes with new words...")
