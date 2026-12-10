@@ -4,7 +4,7 @@
 \alias{map.fine}
 \title{map.fine}
 \usage{
-map.fine(gws, gg, minsize = 0, return.gw = TRUE)
+map.fine(gws, gg, minsize = 0, return.gw = TRUE, cuts = NULL)
 }
 \arguments{
 \item{gws}{gWalk object to be mapped}
@@ -15,6 +15,11 @@ map.fine(gws, gg, minsize = 0, return.gw = TRUE)
 
 \item{return.gw}{logical, if TRUE returns a new gWalk object, if FALSE returns a list of mapped
 snode.id's}
+
+\item{cuts}{(default = NULL) optional graph cuts with a \code{snap.win} column
+(\code{disjoin_graph()$dis.bps}, see \code{\link[=read_snap_windows]{read_snap_windows()}}); if given, the junction-side ends of the
+read segments are first snapped onto them (\code{\link[=snap_read_ends]{snap_read_ends()}}). NULL maps the read coordinates
+as they are.}
 }
 \value{
 list of mapped snode.id's or a new gWalk object

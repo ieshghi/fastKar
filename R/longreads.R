@@ -4,10 +4,10 @@
 ## with BiocGenerics::score), probdists -> kar_probdists and jac -> jaccard, and
 ## the opt-in arguments compare_kars_data(seed=) and build_events(mc.events=).
 
-#' @importFrom data.table fifelse rleid fwrite
+#' @importFrom data.table fifelse rleid fwrite data.table setkeyv
 #' @importFrom GenomicAlignments explodeCigarOps explodeCigarOpLengths cigarWidthAlongQuerySpace
 #' @importFrom GenomicRanges granges
-#' @importFrom IRanges ranges nearest distance
+#' @importFrom IRanges ranges `ranges<-` nearest distance
 #' @importFrom S4Vectors `mcols<-` values `values<-` split
 #' @importFrom GenomeInfoDb `seqlengths<-`
 #' @importFrom gChain cgChain links lift
@@ -247,14 +247,20 @@ get.freeze <- function(gg){
 #' @param return.gw logical, if TRUE returns a new gWalk object, if FALSE returns a list of mapped
 #' snode.id's
 #' @param minsize minimum size of a node to be included in the output
+#' @param cuts (default = NULL) optional graph cuts with a `snap.win` column
+#' (`disjoin_graph()$dis.bps`, see [read_snap_windows()]); if given, the junction-side ends of the
+#' read segments are first snapped onto them ([snap_read_ends()]). NULL maps the read coordinates
+#' as they are.
 #' @return list of mapped snode.id's or a new gWalk object
 #' @author Andrew Ma
 #' @export
-map.fine <- function(gws, gg, minsize=0, return.gw = TRUE){
+map.fine <- function(gws, gg, minsize=0, return.gw = TRUE, cuts = NULL){
 	if(!inherits(gws, 'gWalk')) stop("gws must be a gWalk object")
 	if(!inherits(gg, 'gGraph')) stop("gg must be a gGraph object")
 
 	qq <- grl.unlist(gws$grl)     # coarse nodes, grl.ix = read walk, grl.iix = node in walk
+	# move junction-side read ends onto their graph cut
+	if (!is.null(cuts)) qq <- snap_read_ends(qq, cuts)
 
 	ov <- gr.findoverlaps(qq, gg$nodes$gr, ignore.strand = TRUE)    # we ignore gg's strands
 
@@ -291,6 +297,108 @@ map.fine <- function(gws, gg, minsize=0, return.gw = TRUE){
 	return(out)
 }
 
+
+#' Snap the junction-side ends of read segments onto graph cuts
+#'
+#' A read's segments are joined by read junctions. Each segment end that sits at such a junction
+#' (the end of segment k < K and the start of segment k > 1, in read orientation) defines a
+#' breakpoint in the `Junction$breakpoints` convention ('cut after'): a start-side end s gives
+#' s - 1, an end-side end e gives e. As in [jct.filter()], the breakpoint is matched to the nearest
+#' cut on the same sequence; if it lies within that cut's `snap.win` bp, the read end is moved onto
+#' the cut (start-side s -> cut + 1, end-side e -> cut). Cuts with `snap.win = NA` (read-derived
+#' novel cuts) never attract read ends. An end is left alone if moving it would empty the segment.
+#' Read ends that are not at a read junction are never moved.
+#'
+#' @param qq GRanges of coarse read segments (`grl.unlist(gws$grl)`: `grl.ix` = read, `grl.iix` =
+#' order in read)
+#' @param cuts GRanges of width-1 cuts with integer column `snap.win` (bp; NA = never snap)
+#' @return `qq` with snapped ranges (all metadata kept)
+#' @author Andrew Ma
+#' @keywords internal
+snap_read_ends <- function(qq, cuts) {
+	if (is.null(cuts$snap.win)) stop("cuts need a snap.win column (see read_snap_windows())")
+	a <- cuts[!is.na(cuts$snap.win)]
+	if (!length(a) || !length(qq)) return(qq)
+	A <- data.table(chr = as.character(seqnames(a)), pos = start(a),
+		win = as.numeric(a$snap.win))
+	A <- unique(A, by = c("chr", "pos"))
+	setkeyv(A, c("chr", "pos"))
+	K <- ave(qq$grl.iix, qq$grl.ix, FUN = max)
+	st <- as.character(strand(qq))
+	s.j <- (qq$grl.iix > 1 & st == "+") | (qq$grl.iix < K & st == "-")  # junction-side start
+	e.j <- (qq$grl.iix < K & st == "+") | (qq$grl.iix > 1 & st == "-")  # junction-side end
+	chr <- as.character(seqnames(qq))
+	# bp: read breakpoints ('cut after'); returns the snapped breakpoints
+	near <- function(bp, ix) {
+		Q <- data.table(chr = chr[ix], pos = bp, i = seq_along(bp))
+		m <- A[Q, on = c("chr", "pos"), roll = "nearest",
+			.(i = i.i, apos = x.pos, win = x.win)]
+		hit <- !is.na(m$apos) & abs(m$apos - bp[m$i]) <= m$win
+		out <- bp
+		out[m$i[hit]] <- m$apos[hit]
+		out
+	}
+	s <- start(qq)
+	e <- end(qq)
+	ns <- s
+	ne <- e
+	if (any(s.j)) ns[s.j] <- near(s[s.j] - 1L, which(s.j)) + 1L
+	if (any(e.j)) ne[e.j] <- near(e[e.j], which(e.j))
+	bad <- ns > ne
+	ns[bad] <- s[bad]
+	ne[bad] <- e[bad]
+	ranges(qq) <- IRanges(ns, ne, names = names(qq))
+	qq
+}
+
+
+#' Read-snapping windows for the cuts of a disjoined event graph
+#'
+#' Annotates the cuts returned by [jct.filter()] with the distance within which [snap_read_ends()]
+#' moves a read's junction-side end onto them. Only anchors (cuts that come from the event graph's
+#' ALT junctions) attract reads; read-derived novel cuts get `NA`. An anchor is *imprecise* if
+#' every ALT junction with a breakend there is flagged `IMPRECISE = TRUE` or has
+#' `EVDNC == "DSCRD"` (SV-caller VCF fields kept on the event graph's ALT edges:
+#' discordant-pair-only calls whose coordinates are approximate); it then gets `snap` bp. All other
+#' anchors, including those whose precision is unknown (no such fields), count as precise and get
+#' `snap.precise` bp.
+#'
+#' @param dis.bps GRanges of cuts from [jct.filter()] (column `anchor`; may be absent if there were
+#' no anchors)
+#' @param e.gg event gGraph whose ALT junctions gave the anchors
+#' @param snap window (bp) for imprecise anchors, normally the `snap` used to build the cuts
+#' @param snap.precise (default = 30) window (bp) for precise anchors
+#' @return `dis.bps` with logical column `precise` (NA for novel cuts) and integer column
+#' `snap.win`
+#' @author Andrew Ma
+#' @export
+read_snap_windows <- function(dis.bps, e.gg, snap, snap.precise = 30) {
+	anc <- if (is.null(dis.bps$anchor)) rep(FALSE, length(dis.bps)) else
+		dis.bps$anchor %in% TRUE
+	prec <- rep(NA, length(dis.bps))
+	j <- e.gg$junctions[type == "ALT"]
+	if (length(j) && any(anc)) {
+		jd <- j$dt
+		imp <- if ("IMPRECISE" %in% names(jd)) as.logical(jd$IMPRECISE) %in% TRUE else
+			rep(FALSE, nrow(jd))
+		dsc <- if ("EVDNC" %in% names(jd)) as.character(jd$EVDNC) %in% "DSCRD" else
+			rep(FALSE, nrow(jd))
+		be <- grl.unlist(j$grl)
+		## breakend -> breakpoint as in Junction$breakpoints: '+' at q -> q - 1, '-' at
+		## q -> q
+		B <- data.table(chr = as.character(seqnames(be)),
+			pos = start(be) - (as.character(strand(be)) == "+"),
+			precise = !(imp | dsc)[be$grl.ix])[, .(precise = any(precise)),
+			by = c("chr", "pos")]
+		m <- match(paste(as.character(seqnames(dis.bps)), start(dis.bps)),
+			paste(B$chr, B$pos))
+		prec[anc] <- ifelse(is.na(m[anc]), TRUE, B$precise[m[anc]])  # unknown -> precise
+	}
+	dis.bps$precise <- prec
+	dis.bps$snap.win <- ifelse(anc,
+		ifelse(prec %in% FALSE, as.integer(snap), as.integer(snap.precise)), NA_integer_)
+	dis.bps
+}
 
 
 #' @name jaccard
@@ -447,13 +555,16 @@ read_walk <- function(pr, e.gr, pairs.dt, pad = 50) {
 #'
 #' @param e.gg event gGraph
 #' @param e.gw read gWalk
-#' @param snap integer, max distance to snap read breakpoints to event-graph anchors
+#' @param snap integer, max distance to snap read breakpoints to event-graph anchors; also the
+#' read-end snapping window of imprecise anchors (see [read_snap_windows()])
 #' @param pad (default = 50) gap used to cluster novel breakpoints
-#' @return list with `e.dis` (disjoined gGraph) and `dis.bps` (GRanges of breakpoints with `support`
-#' and `anchor`)
+#' @param snap.precise (default = 30) read-end snapping window (bp) of precise anchors (see
+#' [read_snap_windows()]); does not change the cuts
+#' @return list with `e.dis` (disjoined gGraph) and `dis.bps` (GRanges of breakpoints with
+#' `support`, `anchor`, `precise` and `snap.win`)
 #' @author Andrew Ma
 #' @export
-disjoin_graph <- function(e.gg, e.gw, snap, pad = 50) {
+disjoin_graph <- function(e.gg, e.gw, snap, pad = 50, snap.precise = 30) {
 	e.r.gg  <- e.gw$graph
 	message("filtering junctions...")
 	dis.bps <- jct.filter(bp = gr.start(e.r.gg$junctions[type == "ALT"]$breakpoints),
@@ -466,6 +577,8 @@ disjoin_graph <- function(e.gg, e.gw, snap, pad = 50) {
 	dis.nodes <- gr.breaks(bps = dis.bps, query = e.gg$nodes$gr) %>%
 		gr.stripstrand %>% .[, c()]
 	e.dis <- edgefix(gg = e.gg$copy$disjoin(dis.nodes))
+	# for map_reads()
+	dis.bps <- read_snap_windows(dis.bps, e.gg, snap = snap, snap.precise = snap.precise)
 	list(e.dis = e.dis, dis.bps = dis.bps)
 }
 
@@ -500,13 +613,22 @@ sample_kars <- function(e.dis, n = 1e3, seed = 1, freeze = TRUE) {
 #' @param e.gw read gWalk
 #' @param e.dis disjoined gGraph
 #' @param minsize (default = 0) minimum node width kept
+#' @param dis.bps (default = NULL) cuts of the disjoined graph (`disjoin_graph()$dis.bps`, with
+#' `snap.win`); needed for read-end snapping
+#' @param snap.reads (default = TRUE) snap the junction-side ends of the read segments onto their
+#' anchor cut before mapping ([snap_read_ends()]); FALSE, or `dis.bps = NULL`, maps the read
+#' coordinates as they are (the behaviour before snapping existed)
 #' @return list with `gw` (mapped gWalk), `snodes` (list of signed node ids per read) and `words`
 #' (list of 'a|b|c' strings per read)
 #' @author Andrew Ma
 #' @export
-map_reads <- function(e.gw, e.dis, minsize = 0) {
-	message("mapping read nodes to disjoined graph, dropping nodes < ", minsize, "bp...")
-	e.map.gw     <- map.fine(e.gw, e.dis, minsize = minsize, return.gw = TRUE)
+map_reads <- function(e.gw, e.dis, minsize = 0, dis.bps = NULL, snap.reads = TRUE) {
+	cuts <- if (isTRUE(snap.reads) && !is.null(dis.bps)) dis.bps else NULL
+	if (!is.null(cuts) && is.null(cuts$snap.win))
+		stop("dis.bps has no snap.win column: annotate it with read_snap_windows() or use snap.reads = FALSE")
+	message("mapping read nodes to disjoined graph, dropping nodes < ", minsize, "bp",
+		if (!is.null(cuts)) ", snapping read junction ends to anchors", "...")
+	e.map.gw     <- map.fine(e.gw, e.dis, minsize = minsize, return.gw = TRUE, cuts = cuts)
 	message("getting words...")
 	e.map.snodes <- lapply(e.map.gw$grl, function(gr) gr$map.snode.id)
 	names(e.map.snodes) <- e.map.gw$dt$name
@@ -852,7 +974,8 @@ score_others <- function(pr, eid, prdt, pairs.dt, PLOTDIR, OUTDIR,
 #' @param pr pair id
 #' @param eid event id
 #' @param pairs.dt pairs data.table (columns pair, complex, tumor_bam_ont)
-#' @param cfg list with outdir, snap, pad, ftpad, seed, nsamp, mc.cores, minsize
+#' @param cfg list with outdir, snap, pad, ftpad, seed, nsamp, mc.cores, minsize; optional
+#' snap.precise and snap.reads (if absent, the defaults of disjoin_graph() and map_reads() apply)
 #' @param force (default = FALSE) rebuild even if outputs exist
 #' @return one-row manifest data.table of output paths
 #' @author Andrew Ma
@@ -873,10 +996,14 @@ build_event <- function(pr, eid, pairs.dt, cfg, force = FALSE) {
 
 	g    <- event_graph(pr, eid, pairs.dt, ftpad = cfg$ftpad)
 	rd   <- read_walk(pr, g$e.gr, pairs.dt, pad = cfg$pad)
-	dj   <- disjoin_graph(g$e.gg, rd$e.gw, snap = cfg$snap, pad = cfg$pad)
+	# optional cfg entries, else function defaults
+	opt  <- function(keys) cfg[intersect(keys, names(cfg))]
+	dj   <- do.call(disjoin_graph, c(list(g$e.gg, rd$e.gw, snap = cfg$snap, pad = cfg$pad),
+		opt("snap.precise")))
 	kars <- sample_kars(dj$e.dis, n = cfg$nsamp, seed = cfg$seed, freeze = TRUE)
 	rdst <- get.readL(rd$e.rs)
-	map  <- map_reads(rd$e.gw, dj$e.dis, minsize = cfg$minsize)
+	map  <- do.call(map_reads, c(list(rd$e.gw, dj$e.dis, minsize = cfg$minsize,
+		dis.bps = dj$dis.bps), opt("snap.reads")))
 	pd  <- kar_probdists(kars, readLs = rdst$read.lengths.ls,
 		obs_words = unlist(map$words), minsize = cfg$minsize, mc.cores = cfg$mc.cores)
 	ll   <- score_kars(pd, map$words, pr, eid)

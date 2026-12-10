@@ -180,6 +180,103 @@ test_that("map.fine maps coarse walks to finer node ids, honouring strand", {
 	expect_error(map.fine(rg, 1), "gGraph")
 })
 
+## ---- read-end snapping (snap_read_ends / read_snap_windows / map_reads(snap.reads=)) ----
+## toy graph: ALT edge 5 = chr2 node 5 right -> chr1 node 2 left (breakends 2:2000000-,
+## 1:1000001+), ALT edge 6 = chr1 node 2 right -> chr2 node 5 left; cuts ('cut after') at 1:1e6,
+## 1:2e6, 2:1e6, 2:2e6
+toy_cuts = function(gg, imprecise.edge = NULL, snap = 250, snap.precise = 30) {
+	if (!is.null(imprecise.edge)) {
+		gg = gg$copy
+		gg$edges[imprecise.edge]$mark(IMPRECISE = TRUE)
+	}
+	anc = gUtils::gr.start(gg$junctions[type == "ALT"]$breakpoints)[, c()]
+	anc = gUtils::gr.stripstrand(anc)
+	anc$support = 1L
+	anc$anchor = TRUE
+	novel = toy_bp("1", 2500000)
+	novel$support = 3L
+	novel$anchor = FALSE
+	read_snap_windows(c(anc, novel), gg, snap = snap, snap.precise = snap.precise)
+}
+toy_split_read = function(chr, s, e, strand, qname = "q") {
+	r = GenomicRanges::GRanges(chr, IRanges::IRanges(s, e), strand = strand)
+	r$qname = qname
+	gGnome::gW(grl = S4Vectors::split(r, r$qname))
+}
+words_of = function(gw, gg, ...) unlist(quiet(map_reads(gw, gg, ...))$words)
+gw_summary = function(w) list(dt = w$dt, nodes = gUtils::gr2dt(gUtils::grl.unlist(w$grl)))
+
+test_that("read_snap_windows: precise anchors get snap.precise, IMPRECISE/DSCRD anchors get snap, novel cuts NA", {
+	gg = toy_graph()
+	cu = toy_cuts(gg)  # no VCF fields -> all anchors precise
+	expect_identical(cu$snap.win, c(30L, 30L, 30L, 30L, NA))
+	expect_identical(cu$precise, c(TRUE, TRUE, TRUE, TRUE, NA))
+	cu = toy_cuts(gg, imprecise.edge = 5)  # edge 5's breakpoints: 2:2000000 and 1:1000000
+	key = paste(as.character(GenomicRanges::seqnames(cu)), BiocGenerics::start(cu))
+	expect_identical(cu$snap.win[match(c("2 2000000", "1 1000000", "1 2000000", "2 1000000"),
+		key)], c(250L, 250L, 30L, 30L))
+	## EVDNC == "DSCRD" counts as imprecise too
+	g2 = gg$copy
+	g2$edges[5]$mark(EVDNC = "DSCRD")
+	expect_identical(read_snap_windows(cu[, c("support", "anchor")], g2, 250, 30)$snap.win,
+		cu$snap.win)
+})
+
+test_that("snapping: a read starting 1 bp before a precise '+' breakend loses the 1-bp piece", {
+	gg = toy_graph()
+	cu = toy_cuts(gg)
+	## chr2 node 5 to its right end, then chr1 from 1000000 (1 bp before node 2 starts)
+	rd = toy_split_read(c("2", "1"), c(1500000, 1000000), c(2000000, 1500000), c("+", "+"))
+	expect_identical(unname(words_of(rd, gg, snap.reads = FALSE)), "5|1|2")
+	expect_identical(unname(words_of(rd, gg, dis.bps = cu)), "5|2")
+	## same read in the other orientation: the junction ends are the segments' starts / ends on
+	## '-'
+	rv = toy_split_read(c("1", "2"), c(1000000, 1500000), c(1500000, 2000000), c("-", "-"))
+	expect_identical(unname(words_of(rv, gg, snap.reads = FALSE)), "-2|-1|-5")
+	expect_identical(unname(words_of(rv, gg, dis.bps = cu)), "-2|-5")
+	## the read's outer ends (not at a read junction) never move
+	qq = gUtils::grl.unlist(rd$grl)
+	sn = snap_read_ends(qq, cu)
+	expect_identical(BiocGenerics::start(sn), c(1500000L, 1000001L))
+	expect_identical(BiocGenerics::end(sn), c(2000000L, 1500000L))
+})
+
+test_that("snapping: 60-bp overhang at an imprecise anchor snaps; a precise anchor 236 bp away does not", {
+	gg = toy_graph()
+	## chr2 segment runs 60 bp past the node-5/6 cut at 2:2000000 before jumping to chr1 node 2
+	rd = toy_split_read(c("2", "1"), c(1500000, 1000001), c(2000060, 1500000), c("+", "+"))
+	expect_identical(unname(words_of(rd, gg, snap.reads = FALSE)), "5|6|2")
+	# precise: 60 > 30
+	expect_identical(unname(words_of(rd, gg, dis.bps = toy_cuts(gg))), "5|6|2")
+	# imprecise: 60 <= 250
+	expect_identical(unname(words_of(rd, gg, dis.bps = toy_cuts(gg, imprecise.edge = 5))),
+		"5|2")
+	## a read junction 236 bp from a precise anchor is a different junction: not snapped
+	far = toy_split_read(c("2", "1"), c(1500000, 1000237), c(2000000, 1500000), c("+", "+"))
+	qq = gUtils::grl.unlist(far$grl)
+	expect_identical(BiocGenerics::start(snap_read_ends(qq, toy_cuts(gg)))[2], 1000237L)
+	expect_identical(BiocGenerics::start(snap_read_ends(qq,
+		toy_cuts(gg, imprecise.edge = 5)))[2], 1000001L)
+	## novel cuts (snap.win NA) never attract read ends
+	nv = toy_split_read(c("1", "2"), c(2400000, 1500000), c(2500010, 1600000), c("+", "+"))
+	expect_identical(BiocGenerics::end(snap_read_ends(gUtils::grl.unlist(nv$grl),
+		toy_cuts(gg)))[1], 2500010L)
+})
+
+test_that("snap.reads = FALSE (or no dis.bps) reproduces the old words; missing snap.win is an error", {
+	fine = toy_fine_graph()
+	rg = toy_reads_gw()
+	mr_summary = function(m) c(m[c("snodes", "words")], gw_summary(m$gw))
+	old = mr_summary(quiet(map_reads(rg, fine)))
+	cu = toy_cuts(toy_graph())
+	expect_identical(mr_summary(quiet(map_reads(rg, fine, dis.bps = cu, snap.reads = FALSE))),
+		old)
+	expect_identical(mr_summary(quiet(map_reads(rg, fine, dis.bps = NULL))), old)
+	## single-segment reads have no junction ends: snapping is a no-op
+	expect_identical(quiet(map_reads(rg, fine, dis.bps = cu))$words, old$words)
+	expect_error(quiet(map_reads(rg, fine, dis.bps = cu[, c("support", "anchor")])), "snap.win")
+})
+
 ## ---- sample_kars / map_reads / kar_probdists / score_kars ----
 test_that("sample_kars is deterministic for a fixed seed and freezes REF-only nodes", {
 	fine = toy_fine_graph()
