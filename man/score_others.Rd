@@ -42,7 +42,9 @@ score_others(
 \item{seed}{(default = 1) random seed}
 
 \item{snap}{(default = 250) read-end snapping window of the event's imprecise anchors; should be
-the \code{snap} the event was built with (see \code{\link[=read_snap_windows]{read_snap_windows()}})}
+the \code{snap} the event was built with (see \code{\link[=read_snap_windows]{read_snap_windows()}}); fig2's matrix_cross_score()
+relies on this default. A warning is given if the stored disjoin has \code{snap.win} windows that
+differ from the recomputed ones}
 
 \item{snap.precise}{(default = 30) read-end snapping window of the event's precise anchors}
 

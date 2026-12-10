@@ -248,8 +248,8 @@ test_that("read_snap_windows: precise anchors get snap.precise, IMPRECISE/DSCRD 
 	g2$edges[5]$mark(EVDNC = "DSCRD")
 	expect_identical(read_snap_windows(cu[, c("support", "anchor")], g2, 250, 30)$snap.win,
 		cu$snap.win)
-	expect_error(read_snap_windows(cu[, c("support", "anchor")], gg, snap = 20,
-		snap.precise = 30))
+	expect_identical(unique(read_snap_windows(cu[, c("support", "anchor")], gg, snap = 20,
+		snap.precise = 30)$snap.win[1:4]), 20L)  # capped
 })
 
 test_that("snapping: a read starting 1 bp before a precise '+' breakend loses the 1-bp piece", {
@@ -503,4 +503,5 @@ test_that("score_others: snap.reads = FALSE maps raw reads; TRUE snaps onto the 
 	expect_identical(base::lengths(strsplit(c(w.old$s, w.new$s), "\\|")), c(3L, 2L))
 	expect_identical(w.new[c("n", "r1", "r3")], w.old[c("n", "r1", "r3")])
 	expect_equal(on$res$summary$sumloglik, sll(on$pd, w.new))
+	expect_false(isTRUE(all.equal(on$res$summary$sumloglik, off$res$summary$sumloglik)))
 })

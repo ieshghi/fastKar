@@ -14,7 +14,7 @@ no anchors)}
 
 \item{snap}{window (bp) for imprecise anchors, normally the \code{snap} used to build the cuts}
 
-\item{snap.precise}{(default = 30) window (bp) for precise anchors; must be <= snap}
+\item{snap.precise}{(default = 30) window (bp) for precise anchors; capped at \code{snap}}
 }
 \value{
 \code{dis.bps} with logical column \code{precise} (NA for novel cuts) and integer column

@@ -379,14 +379,14 @@ snap_read_ends <- function(qq, cuts) {
 #' no anchors)
 #' @param e.gg event gGraph whose ALT junctions gave the anchors
 #' @param snap window (bp) for imprecise anchors, normally the `snap` used to build the cuts
-#' @param snap.precise (default = 30) window (bp) for precise anchors; must be <= snap
+#' @param snap.precise (default = 30) window (bp) for precise anchors; capped at `snap`
 #' @return `dis.bps` with logical column `precise` (NA for novel cuts) and integer column
 #' `snap.win`
 #' @author Andrew Ma
 #' @export
 read_snap_windows <- function(dis.bps, e.gg, snap, snap.precise = 30) {
 	# a wider precise window could carry a read end across a novel cut
-	stopifnot(snap.precise <= snap)
+	snap.precise <- min(snap.precise, snap)
 	anc <- if (is.null(dis.bps$anchor)) rep(FALSE, length(dis.bps)) else
 		dis.bps$anchor %in% TRUE
 	prec <- rep(NA, length(dis.bps))
@@ -877,7 +877,9 @@ compare_kars_data <- function(pr, eid, prdt, rank.a = 1, rank.b = -1,
 #' @param N_WALKS (default = 100) karyotypes sampled per graph
 #' @param seed (default = 1) random seed
 #' @param snap (default = 250) read-end snapping window of the event's imprecise anchors; should be
-#' the `snap` the event was built with (see [read_snap_windows()])
+#' the `snap` the event was built with (see [read_snap_windows()]); fig2's matrix_cross_score()
+#' relies on this default. A warning is given if the stored disjoin has `snap.win` windows that
+#' differ from the recomputed ones
 #' @param snap.precise (default = 30) read-end snapping window of the event's precise anchors
 #' @param snap.reads (default = TRUE) snap the junction-side read ends onto the event's own anchor
 #' cuts (`dis.bps` of the stored disjoin; windows recomputed with [read_snap_windows()], so
@@ -928,8 +930,13 @@ score_others <- function(pr, eid, prdt, pairs.dt, PLOTDIR, OUTDIR,
 	message("re-mapping reads onto union partition...")
 	cuts <- NULL  # the event's own anchor cuts (all are node ends of self.dis)
 	if (isTRUE(snap.reads)) {
-		if (length(e$dis.bps)) cuts <- read_snap_windows(e$dis.bps, e$e.gg, snap = snap,
-			snap.precise = snap.precise)
+		if (length(e$dis.bps)) {
+			cuts <- read_snap_windows(e$dis.bps, e$e.gg, snap = snap,
+				snap.precise = snap.precise)
+			if (!is.null(e$dis.bps$snap.win) &&
+				!identical(e$dis.bps$snap.win, cuts$snap.win))
+				warning("read-snapping windows differ from those stored with the event (built with another snap / snap.precise?)")
+		}
 		else message("no stored event cuts (dis.bps): read ends not snapped")
 	}
 	map.u <- map_reads(e$e.gw, self.dis, minsize = minsize, dis.bps = cuts,
