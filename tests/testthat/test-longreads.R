@@ -505,3 +505,32 @@ test_that("score_others: snap.reads = FALSE maps raw reads; TRUE snaps onto the 
 	expect_equal(on$res$summary$sumloglik, sll(on$pd, w.new))
 	expect_false(isTRUE(all.equal(on$res$summary$sumloglik, off$res$summary$sumloglik)))
 })
+
+## ---- event_graph: chromosome names and lengths come from the graph ----
+test_that("event_graph takes names and lengths from the graph (chr-prefixed, non-hg19, and chr-less)", {
+	gg0 = toy_graph()  # chromosomes "1", "2", 3e6 long each, so not hg19
+	gg_chr = {
+		n = gg0$nodes$gr
+		GenomeInfoDb::seqlevels(n) = paste0("chr", GenomeInfoDb::seqlevels(n))
+		gG(nodes = n[, "cn"],
+			edges = gg0$edges$dt[, .(n1, n2, type, cn, n1.side, n2.side)])
+	}
+	run = function(gg, chr) {
+		gg$set(events = data.table(ev.id = 1L, footprint = paste0(chr, ":1900000-2100000")))
+		f = tempfile(fileext = ".rds")
+		on.exit(unlink(f))
+		saveRDS(gg, f)
+		quiet(event_graph("p", 1L, data.table(pair = "p", complex = f), ftpad = 1e5))
+	}
+	for (case in list(list(gg_chr, "chr1"), list(gg0, "1"))) {
+		r = run(case[[1]], case[[2]])
+		expect_equal(as.character(GenomicRanges::seqnames(r$e.gr)), case[[2]])
+		expect_equal(GenomicRanges::start(r$e.gr), 1.8e6)
+		expect_equal(GenomicRanges::end(r$e.gr), 2.2e6)
+		# the graph's length, not hg19's
+		expect_equal(GenomeInfoDb::seqlengths(r$e.gr)[[case[[2]]]], 3e6)
+		expect_gt(length(r$e.gg$nodes), 0)
+		expect_true(all(as.character(GenomicRanges::seqnames(r$e.gg$nodes$gr)) ==
+			case[[2]]))
+	}
+})

@@ -530,8 +530,11 @@ jct.filter <- function(bp, anchors, snap = 250, gap = 50, min.support = 3L,
 event_graph <- function(pr, eid, pairs.dt, ftpad = 1e4) {
 	message("importing graph for ", pr, " event ", eid,"...")
 	pr.gg <- readRDS(pairs.dt[pair == pr, complex])
+	## chromosome lengths come from the graph itself (graph_seqlengths()), not from a default
+	## genome
 	e.gr <- pr.gg$meta$events[ev.id == eid]$footprint %>%
-		parse.gr(seqlengths = hg_seqlengths(chr = FALSE)) + ftpad
+		parse.gr(seqlengths = GenomeInfoDb::seqlengths(pr.gg$nodes$gr)) %>%
+		graph_seqlengths(pr.gg) %>% `+`(ftpad)
 	message("disjoining event...")
 	e.gg <- pr.gg$copy$disjoin(e.gr) %&% e.gr
 	e.gg$simplify()
