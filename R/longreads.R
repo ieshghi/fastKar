@@ -542,6 +542,29 @@ event_graph <- function(pr, eid, pairs.dt, ftpad = 1e4) {
 	list(e.gg = e.gg, e.gr = e.gr)
 }
 
+#' How a bam's chromosome names differ from a GRanges' ("chr" prefix)
+#'
+#' @param gr GRanges (e.g. the event footprint)
+#' @param bam path to a bam
+#' @return "none" if some seqlevel of `gr` is in the bam header (or no rule helps), "add" if the bam
+#' names are the graph names with "chr" prepended, "strip" if they are the graph names without
+#' "chr"
+#' @noRd
+chr_style <- function(gr, bam) {
+	bl <- GenomeInfoDb::seqlevels(Rsamtools::BamFile(bam))
+	gl <- as.character(unique(GenomicRanges::seqnames(gr)))
+	if (any(gl %in% bl)) return("none")
+	if (any(paste0("chr", gl) %in% bl)) return("add")
+	if (any(sub("^chr", "", gl) %in% bl)) return("strip")
+	"none"
+}
+
+#' Rename chromosome names with a style from chr_style(); `back = TRUE` undoes it
+#' @noRd
+chr_rename <- function(x, style, back = FALSE) {
+	if ((style == "add") != back) paste0("chr", x) else sub("^chr", "", x)
+}
+
 #' Read walks for an event
 #'
 #' Reads long reads overlapping the event footprint from the tumor ONT bam, smooths their cigars and
@@ -556,9 +579,18 @@ event_graph <- function(pr, eid, pairs.dt, ftpad = 1e4) {
 #' @export
 read_walk <- function(pr, e.gr, pairs.dt, pad = 50) {
 	message("importing reads...")
-	e.r  <- read.bam(pairs.dt[pair == pr, tumor_bam_ont], gr = e.gr,
+	bam  <- pairs.dt[pair == pr, tumor_bam_ont]
+	sty  <- chr_style(e.gr, bam)  # graph and bam may differ in the "chr" prefix
+	q.gr <- e.gr
+	if (sty != "none")
+		GenomeInfoDb::seqlevels(q.gr) <- chr_rename(GenomeInfoDb::seqlevels(q.gr), sty)
+	e.r  <- read.bam(bam, gr = q.gr,
 		stripstrand = FALSE, isPaired = FALSE, pairs.grl = FALSE,
 		ignore.indels = FALSE, tag = c("SA"))
+	## the reads go back to the graph's naming, so everything downstream sits in graph names
+	if (sty != "none")
+		GenomeInfoDb::seqlevels(e.r) <- chr_rename(GenomeInfoDb::seqlevels(e.r), sty,
+			back = TRUE)
 	e.rs <- smooth.cigar(e.r, smooth.thresh = pad)
 	message("converting to walks...")
 	e.gw <- alignments2gw(e.rs, ignore.overlaps = TRUE)$simplify(by = "qname")

@@ -534,3 +534,43 @@ test_that("event_graph takes names and lengths from the graph (chr-prefixed, non
 			case[[2]]))
 	}
 })
+
+## ---- read_walk: "chr" prefix of graph and bam may differ ----
+toy_bam = function(contig, dir = tempfile()) {
+	dir.create(dir)
+	sam = file.path(dir, "toy.sam")
+	seq = strrep("A", 100)
+	writeLines(c(sprintf("@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:%s\tLN:3000000", contig),
+		sprintf("r1\t0\t%s\t1000001\t60\t100M\t*\t0\t0\t%s\t%s", contig, seq,
+			strrep("I", 100)),
+		sprintf("r2\t16\t%s\t1000301\t60\t100M\t*\t0\t0\t%s\t%s", contig, seq,
+			strrep("I", 100))), sam)
+	Rsamtools::asBam(sam, file.path(dir, "toy"), overwrite = TRUE, indexDestination = TRUE)
+}
+
+test_that("chr_style / chr_rename detect and convert the chr prefix", {
+	bam = toy_bam("chr1")
+	gr1 = GenomicRanges::GRanges("1", IRanges::IRanges(1e6, 1.001e6))
+	grc = GenomicRanges::GRanges("chr1", IRanges::IRanges(1e6, 1.001e6))
+	expect_equal(chr_style(gr1, bam), "add")
+	expect_equal(chr_style(grc, bam), "none")
+	expect_equal(chr_style(grc, toy_bam("1")), "strip")
+	expect_equal(chr_rename(c("1", "X"), "add"), c("chr1", "chrX"))
+	expect_equal(chr_rename(c("chr1", "chrX"), "add", back = TRUE), c("1", "X"))
+	expect_equal(chr_rename(c("chr1", "chrX"), "strip"), c("1", "X"))
+	expect_equal(chr_rename(c("1", "X"), "strip", back = TRUE), c("chr1", "chrX"))
+})
+
+test_that("read_walk reads a chr-named bam with a chr-less window and returns reads in graph names", {
+	for (case in list(list(bam = "chr1", win = "1"), list(bam = "chr1", win = "chr1"),
+		list(bam = "1", win = "chr1"), list(bam = "1", win = "1"))) {
+		pdt = data.table(pair = "p", tumor_bam_ont = toy_bam(case$bam))
+		e.gr = GenomicRanges::GRanges(case$win, IRanges::IRanges(1e6, 1.001e6))
+		rw = quiet(read_walk("p", e.gr, pdt))
+		expect_length(rw$e.rs, 2)
+		expect_true(all(as.character(GenomicRanges::seqnames(rw$e.rs)) == case$win))
+		expect_true(all(grepl(paste0("^", case$win, "$"),
+			as.character(GenomicRanges::seqnames(unlist(rw$e.gw$grl))))))
+		expect_equal(sort(GenomicRanges::start(rw$e.rs)), c(1000001, 1000301))
+	}
+})
