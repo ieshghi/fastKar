@@ -95,6 +95,15 @@ test_that("get.readL dedups by qname and drops NA qwidth", {
 	expect_error(get.readL(1:3), "GRanges")
 })
 
+test_that("get.readL takes the longest qwidth of a qname's records", {
+	al = toy_alns()[1:2]
+	al$qname = c("a", "a")
+	al$qwidth = c(0L, 200L)
+	expect_equal(unname(get.readL(al)$read.lengths.ls), 200)
+	al$qwidth = c(200L, 0L)
+	expect_equal(unname(get.readL(al)$read.lengths.ls), 200)
+})
+
 ## ---- jaccard ----
 test_that("jaccard", {
 	expect_equal(jaccard(1:4, 3:6), 2 / 6)
@@ -573,4 +582,23 @@ test_that("read_walk reads a chr-named bam with a chr-less window and returns re
 			as.character(GenomicRanges::seqnames(unlist(rw$e.gw$grl))))))
 		expect_equal(sort(GenomicRanges::start(rw$e.rs)), c(1000001, 1000301))
 	}
+})
+
+test_that("read_walk drops reads whose only records have no sequence, keeps a primary next to a SEQ-less secondary", {
+	dir = tempfile()
+	dir.create(dir)
+	sam = file.path(dir, "z.sam")
+	seq = strrep("A", 100)
+	writeLines(c("@HD\tVN:1.6\tSO:coordinate", "@SQ\tSN:chr1\tLN:3000000",
+		paste("r1", 0, "chr1", 1000001, 60, "100M", "*", 0, 0, seq, strrep("I", 100),
+			sep = "\t"),
+		paste("r1", 256, "chr1", 1000201, 60, "100M", "*", 0, 0, "*", "*", sep = "\t"),
+		paste("r2", 256, "chr1", 1000301, 60, "100M", "*", 0, 0, "*", "*", sep = "\t")),
+		sam)
+	bam = Rsamtools::asBam(sam, file.path(dir, "z"), overwrite = TRUE, indexDestination = TRUE)
+	pdt = data.table(pair = "p", tumor_bam_ont = bam)
+	e.gr = GenomicRanges::GRanges("1", IRanges::IRanges(1e6, 1.001e6))
+	rw = quiet(read_walk("p", e.gr, pdt))
+	expect_equal(unique(rw$e.rs$qname), "r1")
+	expect_equal(unname(get.readL(rw$e.rs)$read.lengths.ls), 100)
 })

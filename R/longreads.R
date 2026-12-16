@@ -186,7 +186,10 @@ get.readL <- function(reads){
 	# Get read length distribution and average read length
 	reads.gr <- reads.gr[!is.na(mcols(reads.gr)$qwidth)]      # first remove NA qwidth entries
 	u.reads.gr <- reads.gr[!duplicated(mcols(reads.gr)$qname)]    # dedup by qname
-	read.lengths <- mcols(u.reads.gr)$qwidth
+	# a read's length is the longest of its records (a secondary alignment can carry no
+	# sequence, qwidth 0)
+	read.lengths <- as.vector(tapply(mcols(reads.gr)$qwidth, mcols(reads.gr)$qname, max)[
+		as.character(mcols(u.reads.gr)$qname)])
 	mean.read.length <- mean(read.lengths)
 
 	read.lengths.ls <- read.lengths
@@ -591,6 +594,15 @@ read_walk <- function(pr, e.gr, pairs.dt, pad = 50) {
 	if (sty != "none")
 		GenomeInfoDb::seqlevels(e.r) <- chr_rename(GenomeInfoDb::seqlevels(e.r), sty,
 			back = TRUE)
+	## reads with no sequence at all (e.g. a minimap2 secondary alignment, SEQ '*') have length
+	## 0: drop them
+	if (length(e.r)) {
+		qmax <- tapply(e.r$qwidth, e.r$qname, function(w) max(w, na.rm = TRUE))
+		zero <- names(qmax)[is.finite(qmax) & qmax == 0]
+		message("dropping ", length(zero), " zero-length read(s) (no sequence) of ",
+			length(qmax))
+		e.r <- e.r[!e.r$qname %in% zero]
+	}
 	e.rs <- smooth.cigar(e.r, smooth.thresh = pad)
 	message("converting to walks...")
 	e.gw <- alignments2gw(e.rs, ignore.overlaps = TRUE)$simplify(by = "qname")
