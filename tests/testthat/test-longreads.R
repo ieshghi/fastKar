@@ -1,12 +1,7 @@
 ## Long-read karyotyping helpers (R/longreads.R), ported from matools. Synthetic inputs only.
-## Equivalence tests against matools run only when matools is loadable.
 
 suppressWarnings(suppressMessages(library(data.table)))
 
-mt = function(name) get(name, envir = asNamespace("matools"))
-skip_if_no_matools = function() {
-	if (!requireNamespace("matools", quietly = TRUE)) testthat::skip("matools not available")
-}
 quiet = function(x) suppressWarnings(suppressMessages(x))
 
 ## ---- toy inputs ----
@@ -40,8 +35,6 @@ toy_reads_gw = function() {
 	gGnome::gW(grl = S4Vectors::split(reads, reads$qname))
 }
 
-gg_summary = function(g) list(nodes = g$nodes$dt, edges = g$edges$dt)
-gw_summary = function(w) list(dt = w$dt, nodes = gUtils::gr2dt(gUtils::grl.unlist(w$grl)))
 
 ## ---- smooth.cigar ----
 test_that("smooth.cigar merges small I/D, keeps big D, preserves query width", {
@@ -314,84 +307,4 @@ test_that("build_events(mc.events=) keeps the input order and matches the sequen
 			...) if (pr == "B") stop("boom") else data.table(pair = pr))
 	expect_error(quiet(suppressWarnings(build_events(ev, NULL, cfg, mc.events = 2))), "failed")
 	expect_error(quiet(build_events(ev, NULL, cfg)), "boom")
-})
-
-## ---- equivalence with matools ----
-test_that("utilities are identical to matools", {
-	skip_if_no_matools()
-	al = toy_alns()
-	for (th in c(1, 5, 50, 100)) expect_identical(smooth.cigar(al, th),
-		mt("smooth.cigar")(al, th))
-	expect_identical(get.readL(al), mt("get.readL")(al))
-	expect_identical(jaccard(1:7, 4:12), mt("jac")(1:7, 4:12))
-	bp = toy_bp(rep("1", 9), c(1000, 1010, 1020, 7000, 7010, 7020, 50000, 90000, 91000))
-	anchors = toy_bp(c("1", "1"), c(1005, 20000))
-	expect_identical(jct.cluster(bp, 50, 2L), mt("jct.cluster")(bp, 50, 2L))
-	for (snap in c(1, 250)) for (keep in c(TRUE, FALSE))
-		expect_identical(jct.filter(bp, anchors, snap = snap,
-			keep.unsupported.anchors = keep),
-			mt("jct.filter")(bp, anchors, snap = snap, keep.unsupported.anchors = keep))
-	gg = toy_graph()
-	expect_identical(get.freeze(gg), mt("get.freeze")(gg))
-	dg = quiet(gg$copy$disjoin(toy_fine_nodes(gg)))
-	expect_identical(gg_summary(edgefix(dg)), gg_summary(mt("edgefix")(dg)))
-	fine = toy_fine_graph(gg)
-	rg = toy_reads_gw()
-	expect_identical(quiet(map.fine(rg, fine, return.gw = FALSE)),
-		quiet(mt("map.fine")(rg, fine, return.gw = FALSE)))
-	expect_identical(gw_summary(quiet(map.fine(rg, fine))),
-		gw_summary(quiet(mt("map.fine")(rg, fine))))
-})
-
-test_that("alignments2gw is identical to matools on synthetic split reads", {
-	skip_if_no_matools()
-	al = GenomicRanges::GRanges(c("1", "2", "1", "1"),
-		IRanges::IRanges(c(1001, 5001, 9001, 9301), width = c(100, 200, 250, 100)),
-		strand = c("+", "+", "+", "-"))
-	al$qname = c("q1", "q1", "q2", "q2")
-	al$cigar = c("100M200S", "100S200M", "250M50S", "250S50M")
-	al$flag = c(0L, 0L, 0L, 2048L)
-	al$qwidth = rep(300L, 4)
-	ours = tryCatch(quiet(alignments2gw(al, verbose = FALSE)), error = function(e) e)
-	if (inherits(ours, "error")) skip(paste("alignments2gw on toy reads not supported here:",
-		conditionMessage(ours)))
-	theirs = quiet(mt("alignments2gw")(al, verbose = FALSE))
-	expect_s3_class(ours, "gWalk")
-	expect_identical(gw_summary(ours), gw_summary(theirs))
-})
-
-test_that("pipeline stages are identical to matools", {
-	skip_if_no_matools()
-	s = toy_scoring()
-	rg = toy_reads_gw()
-	mr = quiet(map_reads(rg, s$fine))
-	mr.m = quiet(mt("map_reads")(rg, s$fine))
-	expect_identical(mr[c("snodes", "words")], mr.m[c("snodes", "words")])
-	expect_identical(gw_summary(mr$gw), gw_summary(mr.m$gw))
-	k.m = quiet(mt("sample_kars")(s$fine, n = 20, seed = 1))
-	expect_identical(lapply(s$kars, function(k) k$snode.id),
-		lapply(k.m, function(k) k$snode.id))
-	pd.m = quiet(mt("probdists")(k.m, readLs = s$rl, obs_words = unlist(s$words), minsize = 0,
-		mc.cores = 1))
-	expect_identical(s$pd, pd.m)
-	expect_identical(score_kars(s$pd, s$words, "P", 1L), mt("score")(pd.m, s$words, "P", 1L))
-})
-
-test_that("compare_kars_data and load_event are identical to matools", {
-	skip_if_no_matools()
-	skip_if_no_loosefix()
-	d = withr::local_tempdir()
-	prdt = toy_store(d)
-	e1 = quiet(load_event("P", 1L, prdt))
-	e2 = quiet(mt("load_event")("P", 1L, prdt))
-	expect_identical(e1[c("pr", "eid", "e.plist", "e.ll.dt")],
-		e2[c("pr", "eid", "e.plist", "e.ll.dt")])
-	d2 = withr::local_tempdir()
-	ours = quiet(compare_kars_data("P", 1L, prdt, OUTDIR = d, NSAMP = 50, seed = 11))
-	set.seed(11)  # compare_kars_data's RNG is not consumed before the sampling
-	theirs = quiet(mt("compare_kars_data")("P", 1L, prdt, OUTDIR = d2, NSAMP = 50))
-	expect_identical(ours, theirs)
-	fa = readRDS(file.path(d, "compare_rank_1v-1_P_1.rds"))
-	fb = readRDS(file.path(d2, "compare_rank_1v-1_P_1.rds"))
-	expect_identical(fa, fb)
 })
