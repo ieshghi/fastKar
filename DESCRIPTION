@@ -27,6 +27,9 @@ Imports:
     pracma,
     MASS,
     gUtils,
+    bamUtils,
+    gChain,
+    GenomicAlignments,
     data.table,
     parallel,
     Rcpp,
@@ -43,7 +46,9 @@ Remotes:
     mskilab-org/gUtils,
     mskilab-org/GxG,
     mskilab-org/skitools,
-    mskilab-org/gTrack
+    mskilab-org/gTrack,
+    mskilab-org/bamUtils,
+    mskilab-org/gChain
 biocViews:
 LazyData: true
 Suggests:

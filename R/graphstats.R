@@ -382,21 +382,6 @@ reads_fromwalk = function(walk, readL, minsize=0, use.nodes=NULL){
 	return(unique(reads))
 }
 
-longread_kl = function(walk_x, walk_y, graph=NULL, readL=1e4, depth = 1, background = 1e-5,
-	use.nodes=use.nodes, mc.cores=1) {
-	if (is.null(walk_x$graph)){
-		if(is.null(graph)){
-			stop('Must provide either a gWalk object or a graph as input to function')
-		}
-		walk_x$graph = graph
-		walk_y$graph = graph
-	}else{
-		graph = walk_x$graph
-	}
-	liktest_separable_lr(walk_x, walk_y, readL=readL, depth=depth, background=background,
-		mc.cores=mc.cores, use.nodes=use.nodes, return.kl=T)
-}
-
 hic_kl = function(walk_x, walk_y, target_region=NULL, graph=NULL, pix.size=1e6, depth = 1, theta=2,
 	mask=NULL) {
 	if (is.null(walk_x$graph)){
