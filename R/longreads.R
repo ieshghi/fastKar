@@ -320,13 +320,22 @@ map.fine <- function(gws, gg, minsize=0, return.gw = TRUE, cuts = NULL){
 #' onto the cut (start-side s -> cut + 1, end-side e -> cut). An end is left alone if moving it
 #' would empty the segment. Read ends that are not at a read junction are never moved. Breakpoints
 #' that jct.filter absorbed into a precise anchor but lie more than `snap.win` bp from it (31-250
-#' bp by default) are deliberately not moved: they keep their partial node. The breakend side is
-#' not used, so of two anchors closer together than the window the nearer one wins even if it is
-#' on the wrong side.
+#' bp by default) are deliberately not moved: they keep their partial node.
+#'
+#' Only anchors whose breakend orientation matches the read end's side are searched: a start-side
+#' end snaps only to the cut of a '+' breakend (a segment that starts right after the cut), an
+#' end-side end only to the cut of a '-' breakend (a segment that ends at the cut). The orientation
+#' is the anchor cut's strand: the anchors of [disjoin_graph()] are the event graph's
+#' `Junction$breakpoints`, whose strand [jct.filter()] keeps, and a cut that is the breakpoint of
+#' breakends of both orientations appears once per strand. So of two opposite-orientation anchors
+#' closer together than the window, a read end goes to the one on its own side even if the other
+#' is nearer, and if the nearest anchor on its side is beyond that anchor's window the end is left
+#' alone. An anchor with strand '*' (orientation unknown) can be reached from either side.
 #'
 #' @param qq GRanges of coarse read segments (`grl.unlist(gws$grl)`: `grl.ix` = read, `grl.iix` =
 #' order in read)
-#' @param cuts GRanges of width-1 cuts with integer column `snap.win` (bp; NA = never snap)
+#' @param cuts GRanges of width-1 cuts with integer column `snap.win` (bp; NA = never snap); the
+#' strand of an anchor cut is its breakend orientation ('*' = unknown)
 #' @return `qq` with snapped ranges (all metadata kept)
 #' @author Andrew Ma
 #' @keywords internal
@@ -334,19 +343,23 @@ snap_read_ends <- function(qq, cuts) {
 	if (is.null(cuts$snap.win)) stop("cuts need a snap.win column (see read_snap_windows())")
 	a <- cuts[!is.na(cuts$snap.win)]
 	if (!length(a) || !length(qq)) return(qq)
+	# ori: breakend orientation of the anchor ('*' = unknown)
 	A <- data.table(chr = as.character(seqnames(a)), pos = start(a),
-		win = as.numeric(a$snap.win))
-	A <- unique(A, by = c("chr", "pos"))
-	setkeyv(A, c("chr", "pos"))
+		win = as.numeric(a$snap.win), ori = as.character(strand(a)))
 	K <- ave(qq$grl.iix, qq$grl.ix, FUN = max)
 	st <- as.character(strand(qq))
 	s.j <- (qq$grl.iix > 1 & st == "+") | (qq$grl.iix < K & st == "-")  # junction-side start
 	e.j <- (qq$grl.iix < K & st == "+") | (qq$grl.iix > 1 & st == "-")  # junction-side end
 	chr <- as.character(seqnames(qq))
-	# bp: read breakpoints ('cut after'); returns the snapped breakpoints
-	near <- function(bp, ix) {
+	# bp: read breakpoints ('cut after'); side: the anchor orientation that matches the read end;
+	# returns the snapped breakpoints
+	near <- function(bp, ix, side) {
+		# only anchors on the read end's side
+		As <- unique(A[A$ori %in% c(side, "*")], by = c("chr", "pos"))
+		if (!nrow(As)) return(bp)
+		setkeyv(As, c("chr", "pos"))
 		Q <- data.table(chr = chr[ix], pos = bp, i = seq_along(bp))
-		m <- A[Q, on = c("chr", "pos"), roll = "nearest",
+		m <- As[Q, on = c("chr", "pos"), roll = "nearest",
 			.(i = i.i, apos = x.pos, win = x.win)]
 		hit <- !is.na(m$apos) & abs(m$apos - bp[m$i]) <= m$win
 		out <- bp
@@ -357,8 +370,9 @@ snap_read_ends <- function(qq, cuts) {
 	e <- end(qq)
 	ns <- s
 	ne <- e
-	if (any(s.j)) ns[s.j] <- near(s[s.j] - 1L, which(s.j)) + 1L
-	if (any(e.j)) ne[e.j] <- near(e[e.j], which(e.j))
+	# a segment start meets a '+' breakend, a segment end a '-' breakend
+	if (any(s.j)) ns[s.j] <- near(s[s.j] - 1L, which(s.j), "+") + 1L
+	if (any(e.j)) ne[e.j] <- near(e[e.j], which(e.j), "-")
 	bad <- ns > ne
 	ns[bad] <- s[bad]
 	ne[bad] <- e[bad]

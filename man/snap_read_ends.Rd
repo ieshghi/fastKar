@@ -10,7 +10,8 @@ snap_read_ends(qq, cuts)
 \item{qq}{GRanges of coarse read segments (\code{grl.unlist(gws$grl)}: \code{grl.ix} = read, \code{grl.iix} =
 order in read)}
 
-\item{cuts}{GRanges of width-1 cuts with integer column \code{snap.win} (bp; NA = never snap)}
+\item{cuts}{GRanges of width-1 cuts with integer column \code{snap.win} (bp; NA = never snap); the
+strand of an anchor cut is its breakend orientation ('*' = unknown)}
 }
 \value{
 \code{qq} with snapped ranges (all metadata kept)
@@ -25,9 +26,18 @@ left out of the search); if it lies within that anchor's \code{snap.win} bp, the
 onto the cut (start-side s -> cut + 1, end-side e -> cut). An end is left alone if moving it
 would empty the segment. Read ends that are not at a read junction are never moved. Breakpoints
 that jct.filter absorbed into a precise anchor but lie more than \code{snap.win} bp from it (31-250
-bp by default) are deliberately not moved: they keep their partial node. The breakend side is
-not used, so of two anchors closer together than the window the nearer one wins even if it is
-on the wrong side.
+bp by default) are deliberately not moved: they keep their partial node.
+}
+\details{
+Only anchors whose breakend orientation matches the read end's side are searched: a start-side
+end snaps only to the cut of a '+' breakend (a segment that starts right after the cut), an
+end-side end only to the cut of a '-' breakend (a segment that ends at the cut). The orientation
+is the anchor cut's strand: the anchors of \code{\link[=disjoin_graph]{disjoin_graph()}} are the event graph's
+\code{Junction$breakpoints}, whose strand \code{\link[=jct.filter]{jct.filter()}} keeps, and a cut that is the breakpoint of
+breakends of both orientations appears once per strand. So of two opposite-orientation anchors
+closer together than the window, a read end goes to the one on its own side even if the other
+is nearer, and if the nearest anchor on its side is beyond that anchor's window the end is left
+alone. An anchor with strand '*' (orientation unknown) can be reached from either side.
 }
 \author{
 Andrew Ma

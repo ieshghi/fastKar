@@ -317,6 +317,159 @@ test_that("snap.reads = FALSE (or no dis.bps) reproduces the old words; missing 
 	expect_error(quiet(map_reads(rg, fine, dis.bps = cu[, c("support", "anchor")])), "snap.win")
 })
 
+## ---- orientation-aware read-end snapping ----
+## anchor cuts ('cut after') as disjoin_graph() returns them: the strand is the breakend
+## orientation ('+': a segment starts right after the cut, '-': a segment ends at the cut)
+toy_ori_cuts = function(pos, ori, win = 30L, chr = "1") {
+	cu = toy_bp(chr, pos, ori)
+	cu$support = 1L
+	cu$anchor = TRUE
+	cu$snap.win = as.integer(win)
+	cu
+}
+## one two-segment '+' read per element of `at`. side "start": a chr2 piece, then chr1 from at[i]
+## (a junction-side start); side "end": chr1 up to at[i] (a junction-side end), then a chr2 piece
+toy_junction_reads = function(at, side) {
+	n = length(at)
+	q = rep(sprintf("q%04d", seq_len(n)), each = 2)
+	if (side == "start")
+		return(toy_split_read(rep(c("2", "1"), n), as.vector(rbind(1500000L, at)),
+			as.vector(rbind(1600000L, 1500000L)), "+", q))
+	toy_split_read(rep(c("1", "2"), n), as.vector(rbind(500000L, 1500000L)),
+		as.vector(rbind(at, 1600000L)), "+", q)
+}
+## the reads' segments as map.fine() passes them to snap_read_ends(), on 3 Mb chromosomes (gW
+## would otherwise end each chromosome at the reads' last base)
+toy_qq = function(gw) {
+	qq = gUtils::grl.unlist(gw$grl)
+	GenomeInfoDb::seqlengths(qq) = c("1" = 3e6, "2" = 3e6)[GenomeInfoDb::seqlevels(qq)]
+	qq
+}
+## the chr1 junction-side end of each read, in read order
+chr1_end = function(qq, side) {
+	k = as.character(GenomicRanges::seqnames(qq)) == "1"
+	x = if (side == "start") BiocGenerics::start(qq)[k] else BiocGenerics::end(qq)[k]
+	unname(x[order(qq$grl.ix[k])])
+}
+## the rule without orientation: nearest anchor cut if within the window, else unchanged
+## (breakpoints 'cut after')
+nearest_cut = function(bp, cuts, win = 30L) vapply(bp, function(b) {
+	d = abs(cuts - b)
+	if (min(d) <= win) cuts[which.min(d)] else b
+}, integer(1))
+unoriented = function(cu) {
+	BiocGenerics::strand(cu) = "*"
+	cu
+}
+
+test_that("orientation: of two opposite-orientation anchors 12 bp apart, a read end snaps to the one on its side", {
+	cu = toy_ori_cuts(c(1000000L, 1000012L), c("-", "+"))
+	## start-side end at 1000004 (breakpoint 1000003): 3 bp from the '-' cut, 9 bp from the '+' cut
+	st = toy_qq(toy_junction_reads(1000004L, "start"))
+	expect_identical(chr1_end(snap_read_ends(st, cu), "start"), 1000013L)
+	## end-side end at 1000009: 3 bp from the '+' cut, 9 bp from the '-' cut
+	en = toy_qq(toy_junction_reads(1000009L, "end"))
+	expect_identical(chr1_end(snap_read_ends(en, cu), "end"), 1000000L)
+	## the same ends on '-' reads: the side is the segment's reference side, not the read direction
+	st.rv = toy_qq(toy_split_read(c("1", "2"), c(1000004, 1500000), c(1500000, 1600000),
+		c("-", "-")))
+	expect_identical(chr1_end(snap_read_ends(st.rv, cu), "start"), 1000013L)
+	en.rv = toy_qq(toy_split_read(c("2", "1"), c(1500000, 500000), c(1600000, 1000009),
+		c("-", "-")))
+	expect_identical(chr1_end(snap_read_ends(en.rv, cu), "end"), 1000000L)
+	## the outer read ends never move
+	expect_identical(BiocGenerics::end(snap_read_ends(st, cu))[2], 1500000L)
+	## anchors without orientation ('*'): the nearer, wrong-side cut wins (the rule before
+	## orientation was used)
+	expect_identical(chr1_end(snap_read_ends(st, unoriented(cu)), "start"), 1000001L)
+	expect_identical(chr1_end(snap_read_ends(en, unoriented(cu)), "end"), 1000012L)
+})
+
+test_that("orientation: an end whose only anchor on its side is beyond the window stays unsnapped", {
+	## start-side end at 1000016 (breakpoint 1000015): '-' cut 15 bp away (within 30), the only '+'
+	## cut 42 bp away
+	st = toy_qq(toy_junction_reads(1000016L, "start"))
+	cu = toy_ori_cuts(c(1000000L, 1000057L), c("-", "+"))
+	expect_identical(snap_read_ends(st, cu), st)
+	## before: wrong side
+	expect_identical(chr1_end(snap_read_ends(st, unoriented(cu)), "start"), 1000001L)
+	## a lone anchor of the other orientation never takes the end
+	expect_identical(snap_read_ends(st, toy_ori_cuts(1000000L, "-")), st)
+	## the window is the matching anchor's own: an imprecise '+' anchor (250 bp) 42 bp away does
+	## take it
+	cu.imp = toy_ori_cuts(c(1000000L, 1000057L), c("-", "+"), win = c(30L, 250L))
+	expect_identical(chr1_end(snap_read_ends(st, cu.imp), "start"), 1000058L)
+	## end-side mirror: end at 1000045, '+' cut 12 bp away, the only '-' cut 45 bp away
+	en = toy_qq(toy_junction_reads(1000045L, "end"))
+	expect_identical(snap_read_ends(en, toy_ori_cuts(c(1000000L, 1000057L), c("-", "+"))), en)
+})
+
+test_that("orientation: a single anchor, or anchors of one orientation, snap ends on their side as before", {
+	## one anchor; two anchors 13 bp apart (no ties)
+	for (pos in list(1000000L, c(1000000L, 1000013L))) {
+		## read breakpoints ('cut after') all around them
+		bp = (min(pos) - 40L):(max(pos) + 40L)
+		## start-side ends (breakpoint s - 1) and '+' anchors
+		qq = toy_qq(toy_junction_reads(bp + 1L, "start"))
+		cu = toy_ori_cuts(pos, "+")
+		sn = snap_read_ends(qq, cu)
+		expect_identical(chr1_end(sn, "start") - 1L, nearest_cut(bp, pos))
+		expect_identical(sn, snap_read_ends(qq, unoriented(cu)))
+		## end-side ends (breakpoint e) and '-' anchors
+		qq = toy_qq(toy_junction_reads(bp, "end"))
+		cu = toy_ori_cuts(pos, "-")
+		sn = snap_read_ends(qq, cu)
+		expect_identical(chr1_end(sn, "end"), nearest_cut(bp, pos))
+		expect_identical(sn, snap_read_ends(qq, unoriented(cu)))
+	}
+})
+
+## chr1: A = 1-1e6, B = 1000001-1000012 (12 bp), C = 1000013-2e6; chr2: D, E, F (1 Mb each). One
+## chr1 copy has E in place of B, so chr1 has two ALT breakends 12 bp apart: A's right end ('-',
+## cut 1000000) and C's left end ('+', cut 1000012)
+toy_close_graph = function() {
+	gr = GenomicRanges::GRanges(rep(c("1", "2"), each = 3),
+		IRanges::IRanges(c(1, 1000001, 1000013, 1, 1000001, 2000001),
+			c(1e6, 1000012, 2e6, 1e6, 2e6, 3e6)))
+	gr$cn = 1
+	names(gr) = c("A", "B", "C", "D", "E", "F")
+	w = gGnome::gW(grl = GenomicRanges::GRangesList(gr[c("A", "B", "C")], gr[c("D", "E", "F")],
+		gr[c("A", "E", "C")]))
+	w$graph$edges$mark(cn = 1)
+	w$graph$nodes$mark(cn = 1)
+	w$disjoin()
+	w$graph
+}
+
+test_that("orientation end to end: disjoin_graph() cuts carry the breakend orientation, reads skip the 12 bp node", {
+	gg = toy_close_graph()
+	## r1 (E -> C) starts 9 bp early on chr1, r2 (A -> E) ends 9 bp late; n1 is a far-away read
+	## junction that no anchor absorbs
+	rr = toy_split_read(c("2", "1", "1", "2", "2", "2"),
+		c(1500000, 1000004, 500000, 1000001, 2400000, 2800001),
+		c(2000000, 1500000, 1000009, 1500000, 2500000, 2900000), "+",
+		c("r1", "r1", "r2", "r2", "n1", "n1"))
+	dj = quiet(disjoin_graph(gg, rr, snap = 250))
+	anc = dj$dis.bps[dj$dis.bps$anchor %in% TRUE]
+	expect_setequal(paste(as.character(GenomicRanges::seqnames(anc)), BiocGenerics::start(anc),
+		as.character(BiocGenerics::strand(anc))),
+		c("1 1000000 -", "1 1000012 +", "2 1000000 +", "2 2000000 -"))
+	nd = dj$e.dis$nodes$dt
+	id = function(chr, s) nd$node.id[as.character(nd$seqnames) == chr & nd$start == s]
+	A = id("1", 1)
+	B = id("1", 1000001)
+	C = id("1", 1000013)
+	E = id("2", 1000001)
+	expect_identical(unname(words_of(rr, dj$e.dis, dis.bps = dj$dis.bps)[c("r1", "r2")]),
+		c(paste(E, C, sep = "|"), paste(A, E, sep = "|")))
+	## without orientation the nearer, wrong-side cut wins and the 12 bp node B stays in both
+	## words, as unsnapped
+	old = c(paste(E, B, C, sep = "|"), paste(A, B, E, sep = "|"))
+	expect_identical(unname(words_of(rr, dj$e.dis,
+		dis.bps = unoriented(dj$dis.bps))[c("r1", "r2")]), old)
+	expect_identical(unname(words_of(rr, dj$e.dis, snap.reads = FALSE)[c("r1", "r2")]), old)
+})
+
 ## ---- sample_kars / map_reads / kar_probdists / score_kars ----
 test_that("sample_kars is deterministic for a fixed seed and freezes REF-only nodes", {
 	fine = toy_fine_graph()
