@@ -20,6 +20,8 @@ def n_circular(g):
 	return lambda kar: jnp.zeros(N).at[kar.wid].max(kar.iscyc.astype(float)).sum()
 
 #### amplicon x background trans NLL
+# DEPRECATED (remove once the amplicon-rows NB score is final): the NLL of
+# amp_trans_nll() itself (theta, W, aux[1]); amplicon_nb() uses only its incremental cis map
 
 def load_trans_roles(path):
 	"""per-bin roles (one row per data bin, bins.csv order): chr (chromosome index), A (amplicon
@@ -131,8 +133,11 @@ def load_bin_coverage(path):
 def amplicon_loss(g, hic, amplicon_bin, cov, bins=None, sigma=None, ref=None,
 	caps=(256, 512, 1024, 2048, 4096, 8192, 16384), chunk=256, info=False, cen=None,
 	bin_chr=None):
-	"""amplicon loss L_amp (manuscript Eq. top_loss) as an incremental Term: lognormal score of
-	the coverage-normalized contact vector of the amplicon bin a (amplicon_bin) over the bins
+	"""DEPRECATED (remove once the amplicon-rows NB score is final), except the observed
+	and predicted contact vector (info: Y, pred), which cli.py writes to best_vec.tsv for
+	call_integrations(); the cen rows have no caller.
+	Amplicon loss L_amp as an incremental Term: lognormal score of the coverage-normalized contact
+	vector of the amplicon bin a (amplicon_bin) over the bins
 	j != a (no normalization step, so the vector's level is scored):
 	  data   Y_aj = X_aj / (v_a v_j),
 	  model  Yhat_aj = M_aj / (lam cn_a  lam cn_j),
@@ -279,6 +284,68 @@ def amplicon_loss(g, hic, amplicon_bin, cov, bins=None, sigma=None, ref=None,
 			Y=Xc[rr, cc] / (v[C_][rr] * v[Jc][cc]), pred=cpred)
 	return T, d
 
+def amplicon_nb(g, hic, roles, cov, theta, info=False):
+	"""NB score of every amplicon bin (row a, roles A) against every kept bin off the amplicon
+	(column b, the home chromosome included), as an incremental Term: raw counts
+	  X_ab ~ NB(mean = v_a v_b M_ab / (lam cn_a lam cn_b), theta),
+	the prediction of amplicon_loss() with the coverage correction moved into the mean, so the
+	noise follows the counts and pixels with X_ab = 0 are scored. theta: one value per sample
+	(quiet_theta()). cov = load_bin_coverage(bin_coverage.csv). +inf if the trans budget is
+	negative or the mean is 0 on a pixel with counts.
+	info: return (Term, dict(rows, cols, X, mean = jitted kar -> NB mean, rows x cols))."""
+	import problem as pr
+	K = pr.get_constants()
+	v, lam = cov['v'], cov['lam']
+	cn = np.bincount(np.asarray(hic.bin_of_tile)[np.asarray(hic.tc_tile)],
+		weights=np.asarray(hic.tc_w), minlength=hic.nbin)
+	ok = np.asarray(hic.bin_keep, bool) & (v > 0) & (cov['kcbp'] > 0) & (cn > 0)
+	A, B = roles['A'] & ok, ~roles['A'] & ok
+	base = amp_trans_nll(g, hic, dict(chr=np.zeros(hic.nbin, int), A=A, B=B))
+	A, B = np.nonzero(A)[0], np.nonzero(B)[0]
+	x = np.asarray(hic.x_obs, float)
+	X = jnp.asarray((x + np.triu(x, 1).T)[np.ix_(A, B)])
+	f = v / (lam * np.maximum(cn, 1))
+	scale = jnp.asarray(f[A][:, None] * f[B][None, :])
+	Aj, Bj, bot = jnp.asarray(A), jnp.asarray(B), jnp.asarray(hic.bin_of_tile)
+	am = hic.model == 'alpha'
+	def mean(cis, kar):
+		num, Q, s = pr.trans_model(hic, kar, K)
+		nb = jax.ops.segment_sum(num, bot, num_segments=hic.nbin)
+		m = scale * s * (cis + nb[Aj][:, None] * nb[Bj][None, :] / Q)
+		return m, (jnp.isnan(s) if am else jnp.any(nb < 0))
+	def value(cis, kar):
+		m, bad = mean(cis, kar)
+		bad = bad | jnp.any((X > 0) & ~(m > 0))
+		nll = -jnp.sum(pr.nb_logpmf(X, jnp.maximum(m, 1e-12), theta))
+		return jnp.where(bad, jnp.inf, nll)
+	def init(kar):
+		a = base.init(kar)
+		return a[0], a[1], value(a[0], kar)
+	def update(aux, ko, kn, i, j):
+		a = base.update((aux[0], aux[1]), ko, kn, i, j)
+		return a[0], a[1], value(a[0], kn)
+	T = pr.Term(init, lambda aux: aux[2], update)
+	if not info: return T
+	return T, dict(rows=A, cols=B, X=np.asarray(X),
+		mean=jax.jit(lambda kar: mean(base.init(kar)[0], kar)[0]))
+
+def quiet_theta(X, v_rows, v_cols):
+	"""maximum-likelihood NB theta of the counts X (rows x quiet bins) around the mean
+	level_row v_row v_col, one free level per row"""
+	from scipy.optimize import minimize_scalar
+	from scipy.special import gammaln
+	e = np.asarray(v_rows, float)[:, None] * np.asarray(v_cols, float)[None, :]
+	def nll(log_theta):
+		th = np.exp(log_theta)
+		m = e * (X.sum(1) / e.sum(1))[:, None]
+		for _ in range(50):
+			w = 1 / (1 + m / th)
+			m = e * ((w * X).sum(1) / (w * e).sum(1))[:, None]
+		ll = (gammaln(X + th) - gammaln(th) - gammaln(X + 1) + th * np.log(th / (th + m))
+			+ X * np.log(m / (th + m)))
+		return -ll.sum()
+	return float(np.exp(minimize_scalar(nll, bounds=(-2, 8), method='bounded').x))
+
 def circular_fraction(g, hic, amplicon_bin):
 	"""kar -> share of the copy-bp of the amplicon bin a (amplicon_bin) on circular walks
 	(manuscript: circular fraction; tile copies weighted by their bp, tc_w)"""
@@ -294,6 +361,26 @@ def circular_fraction(g, hic, amplicon_bin):
 		return jnp.sum(per_walk * cyc) / per_walk.sum()
 	return f
 
+def acentric_fraction(g, hic, amplicon_bin, centromere_nodes):
+	"""kar -> share of the copy-bp of the amplicon bin a on circular walks that hold no copy of
+	a centromere-flank node (manuscript: predicted ecDNA fraction); circular_fraction() without
+	the circles that carry a centromere. centromere_nodes: node ids of all flank nodes"""
+	N = 2 * g.nu
+	w = np.zeros(N)
+	q = np.asarray(hic.bin_of_tile)[np.asarray(hic.tc_tile)] == amplicon_bin
+	np.add.at(w, 2 * np.asarray(hic.tc_uid)[q], np.asarray(hic.tc_w)[q])
+	assert w.sum() > 0, 'acentric_fraction: no tile copies in the amplicon bin'
+	w = jnp.asarray(w)
+	side = np.asarray(g.side_of_uid)
+	cen = jnp.asarray(2 * np.nonzero((side == 0) &
+		np.isin(g.node_of_uid, centromere_nodes))[0])
+	def f(kar):
+		cyc = jnp.zeros(N).at[kar.wid].max(kar.iscyc.astype(float))
+		centric = jnp.zeros(N).at[kar.wid[cen]].max(1.0)
+		per_walk = walk_sum(kar, w)
+		return jnp.sum(per_walk * cyc * (1 - centric)) / per_walk.sum()
+	return f
+
 def centromere_links(g, gene_nodes, centromeres):
 	"""one term per chromosome: kar -> copies of the gene nodes on a walk that also holds a copy
 	of one of the chromosome's centromere-flank nodes. centromeres: dict chromosome -> node ids"""
@@ -306,6 +393,49 @@ def centromere_links(g, gene_nodes, centromeres):
 		return lambda kar: jnp.sum(jnp.any(kar.wid[gene][:, None] == kar.wid[cen][None, :],
 			axis=1)).astype(float)
 	return [term(ends(nodes)) for nodes in centromeres.values()]
+
+def copy_metrics(g, gene_nodes, window=(1e6, 1e8), per_decade=10):
+	"""(counts, mean_g): how the copies of the gene nodes are spread over and along the walks
+	counts: list of terms, one per rank: copies on the walk with the most copies, the second
+	most, ... (0 past the last walk with a copy); as many ranks as copies
+	mean_g: term, the clustering of the copies along the linear walks. For a lag bin,
+	  g = pairs of copies on one walk at that distance / the pairs expected with the n copies of
+	  each walk (length L) placed at random on it, n (n - 1) / L^2 x integral of (L - s) ds
+	with both sums over the linear walks and distances between node midpoints; mean_g = mean of g
+	over the lag bins of window (bp, evenly spaced in log lag; bins without expected pairs left
+	out). 1 = random, more = clustered; nan if no linear walk has two copies"""
+	uid = np.nonzero((np.asarray(g.side_of_uid) == 0) & np.isin(g.node_of_uid, gene_nodes))[0]
+	n = len(uid)
+	assert n > 1, 'copy_metrics: fewer than two copies of the gene nodes'
+	gene = jnp.asarray(2 * uid + 1)  # right end of the left half = node midpoint
+	N = 2 * g.nu
+	def ranked_count(rank):
+		def f(kar):
+			per_walk = jnp.zeros(N).at[kar.wid[gene]].add(1.0)
+			# each walk's count once: at its first copy, 0 at the others
+			first = jnp.full(N, n).at[kar.wid[gene]].min(jnp.arange(n))
+			count = jnp.where(first[kar.wid[gene]] == jnp.arange(n), per_walk[kar.wid[gene]], 0.0)
+			return -jnp.sort(-count)[rank]
+		return f
+	decades = np.log10(window)
+	n_bins = int(round((decades[1] - decades[0]) * per_decade))
+	edges = jnp.asarray(10 ** np.linspace(decades[0], decades[1], n_bins + 1))
+	one, two = (jnp.asarray(q) for q in np.triu_indices(n, 1))
+	def mean_g(kar):
+		x, wid, L = kar.coord[gene], kar.wid[gene], kar.L[gene]
+		linear = ~kar.iscyc[gene]
+		pair = (wid[one] == wid[two]) & linear[one]
+		k = jnp.searchsorted(edges, jnp.abs(x[one] - x[two])) - 1
+		inside = pair & (k >= 0) & (k < n_bins)
+		pairs = jnp.zeros(n_bins).at[jnp.clip(k, 0, n_bins - 1)].add(inside.astype(float))
+		others = (wid[:, None] == wid[None, :]).sum(1) - 1
+		s = jnp.minimum(edges[None, :], L[:, None])
+		overlap = jnp.diff(L[:, None] * s - s ** 2 / 2, axis=1)
+		expected = ((linear * others / L ** 2)[:, None] * overlap).sum(0)
+		some = expected > 0
+		ratio = jnp.where(some, pairs / jnp.where(some, expected, 1.0), 0.0)
+		return jnp.where(some.any(), ratio.sum() / jnp.maximum(some.sum(), 1), jnp.nan)
+	return [ranked_count(rank) for rank in range(n)], mean_g
 
 def focus_weights(g, nodes, share):
 	"""node_weights for optimize(): a share of the proposals on the variable nodes in nodes

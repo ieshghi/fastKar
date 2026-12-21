@@ -105,7 +105,7 @@ def _compiled(g, terms_in, energy, block, K, vmap, use_p, node_weights=None):
 def optimize(g, terms, energy=None, T=1.0, chains=16, steps=20000, block=500, seed=0, init=None,
 	init_random=0,
 	t0=None, history_every=0, topk=1, vmap=False, log=print, params=None,
-	node_weights=None, reinit_every=1):
+	node_weights=None, reinit_every=1, keep_b=False):
 	"""Metropolis chains over wirings of g on energy(values); values = tuple of the terms'
 	values.
 	terms: Term or plain f(kar) -> scalar (jittable), a list of them. energy: values -> scalar,
@@ -126,6 +126,8 @@ def optimize(g, terms, energy=None, T=1.0, chains=16, steps=20000, block=500, se
 	node_weights: None (the node of a proposal is uniform over the variable nodes) or one weight
 	per variable node (g.vnodes order), fixed during the run, so proposals stay symmetric; 0 =
 	the node is never proposed (frozen).
+	keep_b: also return b_trace (chains, blocks, n), the wiring of every chain after each block
+	(k-th = step t0 + (k + 1) * block).
 	params: None, or a pytree passed to the energy as energy(values, params) and traced (not
 	baked into the compiled code), so calls that differ only in params (a new target, mixture
 	weights) reuse the compiled block. Compiled functions are cached across calls on the
@@ -211,6 +213,9 @@ def optimize(g, terms, energy=None, T=1.0, chains=16, steps=20000, block=500, se
 		HE[:, 0] = E
 		Hv[:, 0] = [[float(x) for x in vals_of(s['aux'])] for s in states]
 	tr_steps, tr_best, tr_cur = [], [], []
+	if keep_b:
+		dtype = np.uint16 if 2 * g.nu <= 65536 else np.int32
+		b_trace = np.empty((C, nb, b0.shape[1]), dtype)
 	max_drift = 0.0
 	acc_tot = np.zeros(C)
 	wall0 = time.time()
@@ -232,6 +237,8 @@ def optimize(g, terms, energy=None, T=1.0, chains=16, steps=20000, block=500, se
 				states[c], a, ys = bj(states[c], ks[c], T, p)
 				outs.append((float(a), np.asarray(ys[0]), np.asarray(ys[1])))
 		for c in range(C):
+			if keep_b:
+				b_trace[c, blk] = np.asarray(states[c]['b'])
 			acc_tot[c] += float(outs[c][0])
 			if hist:
 				k = slice(1 + blk * nk, 1 + (blk + 1) * nk)
@@ -281,7 +288,8 @@ def optimize(g, terms, energy=None, T=1.0, chains=16, steps=20000, block=500, se
 		wall_s=wall, ms_per_proposal=wall / (nb * block * C) * 1e3,
 		reinit_every=reinit_every, max_drift=max_drift,
 		T=T)
-	return dict(b=np.stack([np.asarray(s['b']) for s in states]), E=E,
+	extra = dict(b_trace=b_trace) if keep_b else {}
+	return dict(extra, b=np.stack([np.asarray(s['b']) for s in states]), E=E,
 		values=np.array([[float(x) for x in vals_of(s['aux'])] for s in states]).T,
 		t_end=t0 + nb * block,
 		best=best, top=top, history=history,

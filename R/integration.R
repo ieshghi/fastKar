@@ -36,6 +36,8 @@
 	kc[as.integer(names(s))] = s
 	data.table(bin=seq_along(tl)-1L, v=v, kcbp=kc, lam=sum(e[k])/sum(cbp[k]))
 }
+
+# DEPRECATED (remove once the amplicon-rows NB score is final): no caller
 centromere_bins = function(bins, build, gap=1e6, ok=NULL){
 	# Centromere-flank rows of the kinf amplicon loss (scores.py amplicon_loss cen=).
 	# bins: data.table/GRanges of a prep_data_for_py() problem (bins.csv order);
@@ -108,6 +110,8 @@ hic_is_chr = function(path) {
 }
 
 ## ---- Karyotype hypotheses ----
+## DEPRECATED (remove once the amplicon-rows NB score is final), except fastKar_centromeres():
+## superseded by infer_topology(); only archived scripts and test-integration.R call them.
 ## boil_greedy(): ecDNA
 ## karyotypes (circles peeled greedily from the graph, rest decomposed); squeeze(): HSR karyotypes
 ## (lowest amplicon entropy). Helpers: find_circles, score_circles, greedypeel, subtract_walk,

@@ -21,9 +21,11 @@ gene to the site chromosome's centromere), integration = per chromosome the surv
 passing the centromere filter (centromere, cen_share, sites)).
 }
 \description{
-Data peaks: n_ab ~ NB(mu = level v_b, theta), level and theta by maximum likelihood on the
-scored background bins not near a junction breakend; candidates = the bins near one
-(near_breakend); one-sided p = P(N >= n_ab), Bonferroni over the candidates at alpha;
+Data peaks: n_ab ~ NB(mu = level v_b, theta), theta = the run's fitted NB score theta
+(summary.json), level = sum n_ab / sum v_b over the background bins b (bin_table.tsv B: off
+the footprint and off the gene's chromosome) of the amplicon bin's row; candidates = the
+background bins near a junction breakend (near_breakend); one-sided
+p = P(N >= n_ab), Bonferroni over the candidates at alpha;
 adjacent passing bins merged into sites. Simulated peaks: the same test (same level and
 theta) on the best state's predicted counts round(pred_b v_a v_b) (v_a = median n_ab /
 (y_ab v_b) over n_ab > 0). A data site remains in the simulated data if a simulated site

@@ -21,6 +21,10 @@ infer_topology(
   block = 100,
   focus_share = 0.75,
   seed = 0,
+  save_wirings = FALSE,
+  init = NULL,
+  score_bins = c("background", "all"),
+  rows = c("amplicon", "gene"),
   run = TRUE,
   device = c("auto", "gpu", "cpu"),
   gpu = NULL,
@@ -56,29 +60,43 @@ block, seed.}
 
 \item{focus_share}{share of proposals on amplicon nodes and nodes joined to them.}
 
+\item{save_wirings}{TRUE: write the wiring of every chain after each block to
+out/wirings.npy.}
+
+\item{init}{.npy of starting wirings, e.g. out/wirings.npy of an earlier run on the same graph
+(each chain starts from that chain's last wiring); NULL: uniformly random wirings.}
+
+\item{score_bins}{DEPRECATED, used by rows = 'gene' only: bins b of the contact vector y_ab:
+'background' or 'all' (every kept bin with CN > 0 but the amplicon bin).}
+
+\item{rows}{'amplicon': the NB score above. 'gene': DEPRECATED, a lognormal loss on the
+coverage-normalized contact vector y_ab = n_ab / (v_a v_b) of the gene's bin alone;
+call_integrations() does not take its fits.}
+
 \item{run}{FALSE: write the problem only.}
 
 \item{device, gpu, cores, python, verbose}{as infer_karyotype() (local backend only).}
 }
 \value{
 list(walks = best gWalk, trace = every chain and step (step, chain, nll,
-circular_fraction), contacts = per scored background bin (chr, start, end, x = n_ab, v =
+circular_fraction, ecdna_frac = acentric circular fraction), contacts = the gene bin's
+contacts per kept bin (rows = 'gene': per scored bin) (chr, start, end, x = n_ab, v =
 v_b, obs = y_ab, pred = predicted y_ab of the best state), summary, bins = bin_table,
 workdir, out); run = FALSE: list(bins, workdir).
 }
 \description{
-Fits the walks of gg to the coverage-normalized contact vector of the amplicon bin a (the
-1 Mb bin holding the midpoint of gene) with the background bins B,
-y_ab = n_ab / (v_a v_b),
-by searching on the amplicon loss L_amp (a lognormal NLL; sigma = 1.4826 x MAD of the
-observed log y_ab). Amplicon bins: kept bins overlapping a node of footprint with CN >=
-amplicon_cn. Background bins: kept bins with coverage > 0 and CN > 0, off footprint and off
-the chromosome of a. Kept: chrs, less than half in the reference mask. v_b: contacts of the
-bin's kept 10 kb bins with other kept 10 kb bins (.bin_coverage()).
+Searches on the NB score of every amplicon bin a against every kept bin b off the amplicon (the
+gene's chromosome included), raw counts with the coverage correction in the mean:
+n_ab ~ NB(v_a v_b M_ab / (lam cn_a lam cn_b), theta),
+theta fitted once per sample on the bins away from junctions and off the amplicon's
+chromosomes. Amplicon bins: kept bins overlapping a node of footprint with CN >= amplicon_cn.
+Kept: chrs, less than half in the reference mask, coverage > 0 and CN > 0. v_b: contacts of
+the bin's kept 10 kb bins with other kept 10 kb bins (.bin_coverage()). Background bins (for
+call_integrations()): kept bins off footprint and off the gene's chromosome.
 }
 \details{
 The problem is written to workdir (problem/, bin_table.tsv, centromere_nodes.tsv,
 inputs.rds) and reused when workdir already holds one built from the same inputs. The search
-(cli.py --loss amplicon, see its run_amplicon()) is plain MCMC: independent chains at T = 1
+(cli.py --loss amplicon_rows, see its run_amplicon()) is plain MCMC: independent chains at T = 1
 from random wirings; the second half of all chains pooled is the posterior.
 }

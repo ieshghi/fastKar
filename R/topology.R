@@ -3,18 +3,18 @@
 #' Topology inference of an amplicon from Hi-C (manuscript: Topological inference with Hi-C
 #' fastKar).
 #'
-#' Fits the walks of gg to the coverage-normalized contact vector of the amplicon bin a (the
-#' 1 Mb bin holding the midpoint of gene) with the background bins B,
-#'   y_ab = n_ab / (v_a v_b),
-#' by searching on the amplicon loss L_amp (a lognormal NLL; sigma = 1.4826 x MAD of the
-#' observed log y_ab). Amplicon bins: kept bins overlapping a node of footprint with CN >=
-#' amplicon_cn. Background bins: kept bins with coverage > 0 and CN > 0, off footprint and off
-#' the chromosome of a. Kept: chrs, less than half in the reference mask. v_b: contacts of the
-#' bin's kept 10 kb bins with other kept 10 kb bins (.bin_coverage()).
+#' Searches on the NB score of every amplicon bin a against every kept bin b off the amplicon (the
+#' gene's chromosome included), raw counts with the coverage correction in the mean:
+#'   n_ab ~ NB(v_a v_b M_ab / (lam cn_a lam cn_b), theta),
+#' theta fitted once per sample on the bins away from junctions and off the amplicon's
+#' chromosomes. Amplicon bins: kept bins overlapping a node of footprint with CN >= amplicon_cn.
+#' Kept: chrs, less than half in the reference mask, coverage > 0 and CN > 0. v_b: contacts of
+#' the bin's kept 10 kb bins with other kept 10 kb bins (.bin_coverage()). Background bins (for
+#' call_integrations()): kept bins off footprint and off the gene's chromosome.
 #'
 #' The problem is written to workdir (problem/, bin_table.tsv, centromere_nodes.tsv,
 #' inputs.rds) and reused when workdir already holds one built from the same inputs. The search
-#' (cli.py --loss amplicon, see its run_amplicon()) is plain MCMC: independent chains at T = 1
+#' (cli.py --loss amplicon_rows, see its run_amplicon()) is plain MCMC: independent chains at T = 1
 #' from random wirings; the second half of all chains pooled is the posterior.
 #' @param gg gGraph with integer node and junction CN.
 #' @param hic .mcool path (raw counts, 1 Mb and 10 kb resolutions).
@@ -30,18 +30,32 @@
 #' @param chains,steps,block,seed search: chains, proposals per chain, proposals per compiled
 #'   block, seed.
 #' @param focus_share share of proposals on amplicon nodes and nodes joined to them.
+#' @param save_wirings TRUE: write the wiring of every chain after each block to
+#'   out/wirings.npy.
+#' @param init .npy of starting wirings, e.g. out/wirings.npy of an earlier run on the same graph
+#'   (each chain starts from that chain's last wiring); NULL: uniformly random wirings.
+#' @param score_bins DEPRECATED, used by rows = 'gene' only: bins b of the contact vector y_ab:
+#'   'background' or 'all' (every kept bin with CN > 0 but the amplicon bin).
+#' @param rows 'amplicon': the NB score above. 'gene': DEPRECATED, a lognormal loss on the
+#'   coverage-normalized contact vector y_ab = n_ab / (v_a v_b) of the gene's bin alone;
+#'   call_integrations() does not take its fits.
 #' @param run FALSE: write the problem only.
 #' @param device,gpu,cores,python,verbose as infer_karyotype() (local backend only).
 #' @return list(walks = best gWalk, trace = every chain and step (step, chain, nll,
-#'   circular_fraction), contacts = per scored background bin (chr, start, end, x = n_ab, v =
+#'   circular_fraction, ecdna_frac = acentric circular fraction), contacts = the gene bin's
+#'   contacts per kept bin (rows = 'gene': per scored bin) (chr, start, end, x = n_ab, v =
 #'   v_b, obs = y_ab, pred = predicted y_ab of the best state), summary, bins = bin_table,
 #'   workdir, out); run = FALSE: list(bins, workdir).
 infer_topology = function(gg, hic, gene, footprint, workdir, out = file.path(workdir, 'out'),
 	amplicon_cn = 8, pad = 1e6, chrs = c(1:22, 'X'), mask = NULL, chains = 16, steps = 2e5,
-	block = 100, focus_share = 0.75, seed = 0, run = TRUE,
+	block = 100, focus_share = 0.75, seed = 0, save_wirings = FALSE,
+	init = NULL, score_bins = c('background', 'all'), rows = c('amplicon', 'gene'), run = TRUE,
 	device = c('auto', 'gpu', 'cpu'), gpu = NULL, cores = NULL, python = NULL,
 	verbose = TRUE){
 	device = match.arg(device)
+	rows = match.arg(rows)
+	# DEPRECATED (remove once the amplicon-rows NB score is final): rows = 'gene' and score_bins
+	score_bins = if (rows == 'amplicon') 'all' else match.arg(score_bins)
 	.kinf_check_graph(gg)
 	workdir = normalizePath(workdir, mustWork = FALSE)
 	out = normalizePath(out, mustWork = FALSE)
@@ -50,6 +64,8 @@ infer_topology = function(gg, hic, gene, footprint, workdir, out = file.path(wor
 		amplicon_cn = amplicon_cn, pad = pad, chrs = as.character(chrs), mask = mask,
 		nodes = as.data.table(gg$nodes$dt)[, .(seqnames, start, end, cn)],
 		edges = as.data.table(gg$edges$dt)[, .(n1, n2, n1.side, n2.side, cn, type)])
+	# only 'all' enters the key, so problems built without it stay valid
+	if (score_bins == 'all') key$score_bins = score_bins
 	f_in = file.path(workdir, 'inputs.rds')
 	old = if (file.exists(f_in)) readRDS(f_in)
 	# data.tables read back from disk differ from new ones in their internal attributes
@@ -64,9 +80,12 @@ infer_topology = function(gg, hic, gene, footprint, workdir, out = file.path(wor
 	# for the per-step centromere links (cli.py)
 	writeLines(as.character(readRDS(f_in)$gene_nodes), file.path(pdir, 'gene_nodes.txt'))
 	file.copy(file.path(workdir, 'centromere_nodes.tsv'), pdir, overwrite = TRUE)
+	file.copy(file.path(workdir, 'bin_table.tsv'), pdir, overwrite = TRUE)
 	.kinf_launch(problem = pdir, workdir = workdir, python = py, out = out,
-		args = list(loss = 'amplicon', method = 'mcmc', chains = chains, steps = steps,
-			block = block, seed = seed, `focus-share` = focus_share, device = device),
+		args = list(loss = if (rows == 'amplicon') 'amplicon_rows' else 'amplicon',
+			method = 'mcmc', chains = chains, steps = steps, block = block, seed = seed,
+			`focus-share` = focus_share, `save-wirings` = as.integer(save_wirings),
+			`score-bins` = score_bins, init = init, device = device),
 		gpu = gpu, cores = cores, verbose = verbose)
 	.read_topology(out, gg, bins, workdir)
 }
@@ -94,7 +113,10 @@ infer_topology = function(gg, hic, gene, footprint, workdir, out = file.path(wor
 		stop('the gene midpoint lies on no node of footprint with CN >= ', key$amplicon_cn)
 	bins = .amplicon_background_bins(gg, key$hic, nodes[is_amp], key$footprint, mid,
 		key$mask, key$pad, key$chrs)
-	target = reduce(GRanges(bins$chr, IRanges(bins$start, bins$end))[bins$A | bins$B])
+	used = bins$A | bins$B
+	if (identical(key$score_bins, 'all'))
+		used = used | (bins$kept & bins$v > 0 & bins$max_cn > 0)
+	target = reduce(GRanges(bins$chr, IRanges(bins$start, bins$end))[used])
 	h = .kinf_read_hic(key$hic, gg, 1e6, target, verbose = verbose)
 	invisible(prep_data_for_py(gg, h$hic, depth = h$depth, purity = 1, pix.size = 1e6,
 		target_region = target, write.to.folder = paste0(pdir, '/'), mask = key$mask,
@@ -175,9 +197,11 @@ infer_topology = function(gg, hic, gene, footprint, workdir, out = file.path(wor
 
 #' Integration calls of an infer_topology() fit (manuscript Methods: Integration calls).
 #'
-#' Data peaks: n_ab ~ NB(mu = level v_b, theta), level and theta by maximum likelihood on the
-#' scored background bins not near a junction breakend; candidates = the bins near one
-#' (near_breakend); one-sided p = P(N >= n_ab), Bonferroni over the candidates at alpha;
+#' Data peaks: n_ab ~ NB(mu = level v_b, theta), theta = the run's fitted NB score theta
+#' (summary.json), level = sum n_ab / sum v_b over the background bins b (bin_table.tsv B: off
+#' the footprint and off the gene's chromosome) of the amplicon bin's row; candidates = the
+#' background bins near a junction breakend (near_breakend); one-sided
+#' p = P(N >= n_ab), Bonferroni over the candidates at alpha;
 #' adjacent passing bins merged into sites. Simulated peaks: the same test (same level and
 #' theta) on the best state's predicted counts round(pred_b v_a v_b) (v_a = median n_ab /
 #' (y_ab v_b) over n_ab > 0). A data site remains in the simulated data if a simulated site
@@ -195,11 +219,14 @@ infer_topology = function(gg, hic, gene, footprint, workdir, out = file.path(wor
 call_integrations = function(fit, alpha = 0.05, min_share = 0.5){
 	b = fread(file.path(fit$out, 'best_vec.tsv'), colClasses = list(character = 'chr'))
 	tab = fread(file.path(fit$workdir, 'bin_table.tsv'), colClasses = list(character = 'chr'))
-	d = tab[, .(chr, start, near_breakend)][b, on = .(chr, start)]
+	d = tab[, .(chr, start, near_breakend, B)][b, on = .(chr, start)]
 	stopifnot(!anyNA(d$near_breakend))
+	d = d[B == TRUE][, B := NULL]
 	nc = sum(d$near_breakend)
-	bg = d[near_breakend == FALSE]
-	nf = .nb_level_fit(bg$x, bg$v)
+	theta = jsonlite::read_json(file.path(fit$out, 'summary.json'))$theta
+	if (is.null(theta)) stop('no NB theta in ', fit$out,
+		"/summary.json: run infer_topology() with rows = 'amplicon'")
+	nf = c(level = sum(d$x)/sum(d$v), theta = theta)
 	va = d[x > 0, median(x/(obs*v))]
 	test = function(d){
 		d[, p := pnbinom(x - 1, size = nf[['theta']], mu = nf[['level']]*v,
@@ -236,13 +263,6 @@ call_integrations = function(fit, alpha = 0.05, min_share = 0.5){
 	second_half = seq_len(ncol(links)) > ncol(links)/2
 	share = vapply(seq_len(dim(links)[3]), function(k) mean(links[, second_half, k] > 0), 0)
 	setNames(share, readLines(file.path(out, 'centromeres.txt')))
-}
-
-# ML fit of x ~ NB(mu = level E, theta)
-.nb_level_fit = function(x, E){
-	f = function(p) -sum(dnbinom(x, size = exp(p[2]), mu = exp(p[1])*E, log = TRUE))
-	o = optim(c(log(sum(x)/sum(E)), log(2)), f)
-	c(level = exp(o$par[1]), theta = exp(o$par[2]))
 }
 
 # passing bins (sig) of d merged into sites of adjacent 1 Mb bins: site ('chr:s-e', Mb),
