@@ -540,18 +540,25 @@ jct.filter <- function(bp, anchors, snap = 250, gap = 50, min.support = 3L,
 #' @param pr pair id
 #' @param eid event id (ev.id in the graph's meta$events)
 #' @param pairs.dt data.table keyed/queryable by `pair` with a `complex` column (path to gGraph rds)
-#' @param ftpad (default = 1e4) padding added to the event footprint
+#' @param ftpad (default = 1e4) minimum padding added to the event footprint (bp)
+#' @param ftpad.frac (default = 0.1) fraction of the total footprint width (all ranges summed); the
+#' pad is max(ftpad, ftpad.frac x width), the same on every range; 0 gives the fixed ftpad
 #' @return list with `e.gg` (event gGraph) and `e.gr` (padded footprint GRanges)
 #' @author Andrew Ma
 #' @export
-event_graph <- function(pr, eid, pairs.dt, ftpad = 1e4) {
+event_graph <- function(pr, eid, pairs.dt, ftpad = 1e4, ftpad.frac = 0.1) {
 	message("importing graph for ", pr, " event ", eid,"...")
 	pr.gg <- readRDS(pairs.dt[pair == pr, complex])
 	## chromosome lengths come from the graph itself (graph_seqlengths()), not from a default
 	## genome
 	e.gr <- pr.gg$meta$events[ev.id == eid]$footprint %>%
 		parse.gr(seqlengths = GenomeInfoDb::seqlengths(pr.gg$nodes$gr)) %>%
-		graph_seqlengths(pr.gg) %>% `+`(ftpad)
+		graph_seqlengths(pr.gg)
+	## pad = the larger of ftpad and ftpad.frac of the total footprint width (all ranges summed),
+	## the same pad on every range; trim() keeps it inside the chromosomes
+	pad <- max(ftpad, round(ftpad.frac * sum(as.numeric(GenomicRanges::width(e.gr)))))
+	message("footprint pad: ", pad, " bp")
+	e.gr <- GenomicRanges::trim(e.gr + pad)
 	message("disjoining event...")
 	e.gg <- pr.gg$copy$disjoin(e.gr) %&% e.gr
 	e.gg$simplify()
@@ -1077,7 +1084,8 @@ score_others <- function(pr, eid, prdt, pairs.dt, PLOTDIR, OUTDIR,
 #' @param eid event id
 #' @param pairs.dt pairs data.table (columns pair, complex, tumor_bam_ont)
 #' @param cfg list with outdir, snap, pad, ftpad, seed, nsamp, mc.cores, minsize; optional
-#' snap.precise and snap.reads (if absent, the defaults of disjoin_graph() and map_reads() apply)
+#' snap.precise, snap.reads and ftpad.frac (if absent, the defaults of disjoin_graph(), map_reads()
+#' and event_graph() apply)
 #' @param force (default = FALSE) rebuild even if outputs exist
 #' @return one-row manifest data.table of output paths
 #' @author Andrew Ma
@@ -1096,10 +1104,10 @@ build_event <- function(pr, eid, pairs.dt, cfg, force = FALSE) {
 		return(row)
 	}
 
-	g    <- event_graph(pr, eid, pairs.dt, ftpad = cfg$ftpad)
-	rd   <- read_walk(pr, g$e.gr, pairs.dt, pad = cfg$pad)
 	# optional cfg entries, else function defaults
 	opt  <- function(keys) cfg[intersect(keys, names(cfg))]
+	g    <- do.call(event_graph, c(list(pr, eid, pairs.dt, ftpad = cfg$ftpad), opt("ftpad.frac")))
+	rd   <- read_walk(pr, g$e.gr, pairs.dt, pad = cfg$pad)
 	dj   <- do.call(disjoin_graph, c(list(g$e.gg, rd$e.gw, snap = cfg$snap, pad = cfg$pad),
 		opt("snap.precise")))
 	kars <- sample_kars(dj$e.dis, n = cfg$nsamp, seed = cfg$seed, freeze = TRUE)

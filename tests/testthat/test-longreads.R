@@ -697,6 +697,40 @@ test_that("event_graph takes names and lengths from the graph (chr-prefixed, non
 	}
 })
 
+test_that("event_graph pad = max(ftpad, ftpad.frac x total footprint)", {
+	gg = toy_graph()  # chromosomes "1", "2", 3e6 long each
+	run = function(fp, ...) {
+		gg$set(events = data.table(ev.id = 1L, footprint = fp))
+		f = tempfile(fileext = ".rds")
+		on.exit(unlink(f))
+		saveRDS(gg, f)
+		quiet(event_graph("p", 1L, data.table(pair = "p", complex = f), ...))$e.gr
+	}
+	st = GenomicRanges::start
+	en = GenomicRanges::end
+	## total width 800 kb: default pad = 10% = 80 kb on both ranges
+	r = run("1:1000001-1500000,2:1000001-1300000")
+	expect_equal(st(r), c(1000001, 1000001) - 80000)
+	expect_equal(en(r), c(1500000, 1300000) + 80000)
+	## small footprint (50 kb): ftpad (10 kb) wins
+	r = run("1:1000001-1050000")
+	expect_equal(st(r), 1000001 - 1e4)
+	expect_equal(en(r), 1050000 + 1e4)
+	## ftpad.frac = 0: the fixed ftpad, as before
+	r = run("1:1000001-1500000,2:1000001-1300000", ftpad.frac = 0)
+	expect_equal(st(r), c(1000001, 1000001) - 1e4)
+	expect_equal(en(r), c(1500000, 1300000) + 1e4)
+	## near the chromosome start / end: the pad (100 kb) is trimmed, nothing out of bounds
+	## (windows cross a node boundary so the toy graph has an edge to disjoin on)
+	r = run("1:5001-1005000")
+	expect_equal(st(r), 1)
+	expect_equal(en(r), 1005000 + 1e5)
+	r = run("1:2000001-3000000")
+	expect_equal(st(r), 2000001 - 1e5)
+	expect_equal(en(r), 3e6)
+	expect_true(all(st(r) >= 1 & en(r) <= 3e6))
+})
+
 ## ---- read_walk: "chr" prefix of graph and bam may differ ----
 toy_bam = function(contig, dir = tempfile()) {
 	dir.create(dir)

@@ -14,7 +14,8 @@ build_event(pr, eid, pairs.dt, cfg, force = FALSE)
 \item{pairs.dt}{pairs data.table (columns pair, complex, tumor_bam_ont)}
 
 \item{cfg}{list with outdir, snap, pad, ftpad, seed, nsamp, mc.cores, minsize; optional
-snap.precise and snap.reads (if absent, the defaults of disjoin_graph() and map_reads() apply)}
+snap.precise, snap.reads and ftpad.frac (if absent, the defaults of disjoin_graph(), map_reads()
+and event_graph() apply)}
 
 \item{force}{(default = FALSE) rebuild even if outputs exist}
 }
