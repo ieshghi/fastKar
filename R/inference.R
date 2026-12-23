@@ -477,7 +477,7 @@ prep_data_for_py = function(gg, gm, depth, pix.size=1e5, target_region=NULL, wri
 
 # One row per copy of every junction: edge_id, and the half-node copies n1 and n2 it joins. The
 # k-th junction copy at a node side takes the k-th copy of that half (all n1 ends first, then all
-# n2 ends; problem.py Graph.from_tables() uses the same order). Copies left over are walk ends.
+# n2 ends). Copies left over are walk ends.
 # gg.to.wiring() is not used here: it hands out the copies in another order, and wirings saved by
 # earlier runs (best_b.npy, wirings.npy) would then silently mean other karyotypes.
 .junction_copies = function(gg, halves){

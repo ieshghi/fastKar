@@ -62,9 +62,10 @@ class Graph:
 		self.var_a = np.concatenate([inner_end(0,
 			var_nodes[n][0]) for n in self.vnodes] or [np.zeros(0, int)])
 		self.var_b = {n: inner_end(1, var_nodes[n][1]) for n in self.vnodes}
-		self.moves = np.array([(s + a, s + c) for s,
-			k in zip(self.start, self.cn) for a in range(k)
-			for c in range(a + 1, k)],
+		# every pair of rows of one node: node k has cn[k] rows, from start[k] on
+		self.moves = np.array([(first + row1, first + row2)
+			for first, cn in zip(self.start, self.cn)
+			for row1 in range(cn) for row2 in range(row1 + 1, cn)],
 			dtype=int).reshape(-1, 2)
 		self.move_node = np.repeat(np.arange(len(self.vnodes)),
 			self.cn * (self.cn - 1) // 2)
@@ -101,52 +102,6 @@ class Graph:
 		ee = rd('external_edges')
 		ie = ie.assign(left=ie['left'] - 1, right=ie['right'] - 1)
 		return cls._from_parts(nodes, ee[['n1', 'n2']].values.astype(int) - 1, ie)
-
-	@classmethod
-	def from_tables(cls, nodes, junctions):
-		"""nodes: DataFrame node_id, cn, width (+ optional seqnames, start, end); junctions:
-		DataFrame n1, side1, n2, side2, cn (side = 'left'/'right' of the node the junction
-		attaches to). Same uid / junction-copy assignment as prep_data_for_py: node by node,
-		left copies then right copies (width: left floor(w/2), right the rest); junction
-		rows repeated cn times, the k-th use of (node, side) takes its k-th copy, all n1
-		ends of all rows before all n2 ends."""
-		rows = []
-		for _, r in nodes.iterrows():
-			wl = int(r['width']) // 2
-			for side, w in (('left', wl), ('right', int(r['width']) - wl)):
-				for _ in range(int(r['cn'])):
-					d = dict(node_id=int(r['node_id']), side=side,
-						width=float(w))
-					if 'seqnames' in r and 'start' in r and 'end' in r:
-						d.update(seqnames=r['seqnames'],
-							start=(r['start'] if side == 'left'
-								else r['end'] - w + 1),
-							end=r['start'] + w -
-							1 if side == 'left' else r['end'])
-					rows.append(d)
-		nd = pd.DataFrame(rows)
-		nd['unique.id'] = np.arange(1, len(nd) + 1)
-		uids = defaultdict(list)
-		for u, (n, s) in enumerate(zip(nd['node_id'], nd['side'])):
-			uids[(n, s)].append(u)
-		jr = junctions.loc[junctions.index.repeat(junctions['cn'].astype(int))]
-		occ = defaultdict(int)
-		ends = {}
-		for role in ('1', '2'):
-			for e, (n, s) in enumerate(zip(jr['n' + role], jr['side' + role])):
-				k = (int(n), s)
-				assert occ[k] < len(uids[k]), \
-					f'more junction copies than half-node copies at {k}'
-				ends[(role, e)] = uids[k][occ[k]]
-				occ[k] += 1
-		ext = np.array([(ends[('1', e)], ends[('2', e)]) for e in range(len(jr))],
-			dtype=int)
-		left = nd[nd['side'] == 'left']['node_id']
-		l_u = np.nonzero(nd['side'].values == 'left')[0]
-		r_u = np.nonzero(nd['side'].values == 'right')[0]
-		ie = pd.DataFrame(dict(node_id=left.values, left=l_u, right=r_u))
-		ie['copies'] = ie.groupby('node_id')['node_id'].transform('size')
-		return cls._from_parts(nd, ext, ie)
 
 #### wirings
 
@@ -333,48 +288,75 @@ def same_karyotype(w1, c1, w2, c2):
 #### walk structure: what every score sees
 
 def walkinfo(g, b):
-	"""exact walk structure of a hard wiring b, without Floyd-Warshall: every end has at most
-	one link partner, so the genome is a set of disjoint walks (paths and cycles), found by
-	pointer jumping (log2 N gather rounds; jittable, vmappable). State a = 'enter half-copy a//2
-	at end a, leave at end a^1'; succ(a) = link partner of a^1 (or sink N).
-	Returns per end: coord (bp along its walk), wid (walk id), L (cycle length), iscyc."""
+	"""exact walk structure of a hard wiring b: which walk every end is on, and where.
+
+	Returns, per end (index 2*uid or 2*uid+1):
+	  coord  position along its walk (bp)
+	  wid    walk id (equal for two ends exactly when they are on the same walk)
+	  L      length of the walk if it is a cycle, else the bp from the walk's head to its tail
+	  iscyc  is the walk a cycle?
+
+	Method: pointer jumping, so that the time grows with log2 of the number of ends and not with
+	the length of the walks. A walker is described by its state a: it enters a half-copy (uid
+	a // 2) at end a and leaves it at the other end, a ^ 1. Its successor is the end that a ^ 1
+	is linked to. Every state first knows only its successor; if every state then replaces its
+	pointer by its pointer's pointer, pointers reach 1, 2, 4, 8, ... steps ahead, and a quantity
+	collected on the way (a sum of widths, a minimum) covers 1, 2, 4, 8, ... states.
+	A walk that ends points to an extra state, the sink. A cycle never reaches it: that is how
+	cycles are recognised. They are then cut open at one place and treated as paths.
+	Every walk is found twice, once per reading direction; one of the two is kept.
+	Jittable and vmappable."""
 	nu = g.nu
-	N = 2 * nu
-	# width of the half crossed in state a; sink 0
-	w = jnp.asarray(np.append(np.repeat(g.width_uid, 2), 0.0))
-	K = int(np.ceil(np.log2(N + 1))) + 1
-	idx = jnp.arange(N + 1)
-	# K rounds of pointer doubling: val(a) <- comb(val(a), val(s(a))), s <- s(s)
-	def jump(s, val, comb):
-		def body(_, c):
-			s, v = c
-			return s[s], comb(v, jax.tree.map(lambda x: x[s], v))
-		return jax.lax.fori_loop(0, K, body, (s, val))
-	lp0 = jnp.asarray(g.lp0)
+	n_ends = 2 * nu
+	sink = n_ends
+	# width of the half-copy crossed in each state; 0 for the sink
+	width = jnp.asarray(np.append(np.repeat(g.width_uid, 2), 0.0))
+	n_rounds = int(np.ceil(np.log2(n_ends + 1))) + 1
+	state = jnp.arange(n_ends + 1)
+
+	def jump(pointer, value, combine):
+		"""n_rounds of doubling: value <- combine(value, value at the pointer), pointer <-
+		pointer of the pointer"""
+		def one_round(_, carry):
+			pointer, value = carry
+			value_ahead = jax.tree.map(lambda x: x[pointer], value)
+			return pointer[pointer], combine(value, value_ahead)
+		return jax.lax.fori_loop(0, n_rounds, one_round, (pointer, value))
+
+	# the end every end is linked to: fixed links (lp0) plus those of the wiring; -1 = none
+	partner = jnp.asarray(g.lp0)
 	var_a = jnp.asarray(g.var_a)
-	lp = lp0.at[var_a].set(b).at[b].set(var_a) if g.vnodes else lp0
-	nxt = lp[jnp.arange(N) ^ 1]
-	succ = jnp.append(jnp.where(nxt >= 0, nxt, N), N)
-	# pass 1: cycle detection and the minimum state of each cycle
-	sK, mn = jump(succ, jnp.where(idx < N, idx, N + 1), jnp.minimum)
-	cyc = sK != N
-	# break each cycle in front of its minimum state, then every state lies on a path
-	succ2 = jnp.where(cyc & (succ == mn), N, succ)
-	# pass 2: R(a) = width from state a to the tail inclusive; T(a) = tail state of a's path
-	# (T(sink) = N)
-	_, (R, T) = jump(succ2, (w, idx), lambda v,
-		vs: (v[0] + vs[0], jnp.where(vs[1] == N, v[1], vs[1])))
-	R, T, cyc = R[:N], T[:N], cyc[:N]
-	circ = jax.ops.segment_max(R, T, num_segments=N)[T]  # cycle length (= R at the head)
-	# per half-copy pick the direction with the smaller tail (consistent along each walk)
-	s0 = 2 * jnp.arange(nu)
-	c = jnp.where(T[s0] <= T[s0 + 1], s0, s0 + 1)  # canonical state per uid
-	ce = c ^ 1
-	# entry end at R, exit end at R - width
-	coord = jnp.zeros(N).at[c].set(R[c]).at[ce].set(R[c] - w[c])
-	wid = jnp.zeros(N, int).at[c].set(T[c]).at[ce].set(T[c])
-	L = jnp.zeros(N).at[c].set(circ[c]).at[ce].set(circ[c])
-	iscyc = jnp.zeros(N, bool).at[c].set(cyc[c]).at[ce].set(cyc[c])
+	partner = partner.at[var_a].set(b).at[b].set(var_a) if g.vnodes else partner
+	next_state = partner[jnp.arange(n_ends) ^ 1]
+	successor = jnp.append(jnp.where(next_state >= 0, next_state, sink), sink)
+
+	# pass 1: find the cycles, and the lowest state of each
+	reached, lowest = jump(successor, jnp.where(state < sink, state, sink + 1), jnp.minimum)
+	is_cycle = reached != sink
+	# cut each cycle in front of its lowest state: now every state is on a path
+	successor = jnp.where(is_cycle & (successor == lowest), sink, successor)
+
+	# pass 2: bp from each state to the end of its path (both included), and the path's last
+	# state
+	def add_ahead(here, ahead):
+		bp, tail = here
+		bp_ahead, tail_ahead = ahead
+		return bp + bp_ahead, jnp.where(tail_ahead == sink, tail, tail_ahead)
+	_, (bp_to_tail, tail) = jump(successor, (width, state), add_ahead)
+	bp_to_tail, tail, is_cycle = bp_to_tail[:sink], tail[:sink], is_cycle[:sink]
+	# the largest value on a path is that of its head: the length of the walk
+	length = jax.ops.segment_max(bp_to_tail, tail, num_segments=n_ends)[tail]
+
+	# keep one reading direction per walk, the one whose last state is lower
+	left = 2 * jnp.arange(nu)
+	entry = jnp.where(tail[left] <= tail[left + 1], left, left + 1)
+	leave = entry ^ 1
+	coord = jnp.zeros(n_ends).at[entry].set(bp_to_tail[entry]).at[leave].set(
+		bp_to_tail[entry] - width[entry])
+	wid = jnp.zeros(n_ends, int).at[entry].set(tail[entry]).at[leave].set(tail[entry])
+	L = jnp.zeros(n_ends).at[entry].set(length[entry]).at[leave].set(length[entry])
+	iscyc = jnp.zeros(n_ends, bool).at[entry].set(is_cycle[entry]).at[leave].set(
+		is_cycle[entry])
 	return coord, wid, L, iscyc
 
 class Kar(NamedTuple):
@@ -390,15 +372,10 @@ def kar(g, b):
 
 class Term(NamedTuple):
 	"""a score with an incremental form (optimize.py): init(kar) -> aux; value(aux) -> scalar;
-	update(aux, kar_old, kar_new, i, j) -> aux after swapping rows i, j of b.
-	keyed: update takes a 6th argument, a per-proposal random key (stochastic terms).
-	reinit: optional reinit(aux_old, kar) -> aux used at block boundaries instead of init(kar)
-	(e.g. to keep a stored random draw)."""
+	update(aux, kar_old, kar_new, i, j) -> aux after swapping rows i, j of b."""
 	init: Callable
 	value: Callable
 	update: Callable
-	keyed: bool = False
-	reinit: Any = None
 
 #### Hi-C forward model (port of fastKar R/forward.R + src/forward_kernel.cpp; constants from
 #### data/fastkar_model.json)
@@ -583,30 +560,34 @@ def diag_contacts(widthprod, K=None):
 	K = K or get_constants()
 	return jnp.exp(K['diag_a'] + K['diag_b'] * jnp.log(widthprod))
 
-def pair_contacts(d, wa, wb, C=None, dcut=1e10, dfloor=1e-3, K=None):
-	"""pixel_contacts(d, wa, wb, C); 0 for pairs on different walks (d = bigdist > dcut). Hard
-	cut: a smooth gate 1 / (1 + (d / dcut)^4) lowers cis at 268 Mb by 5e-7 against R"""
-	d = jnp.maximum(d, dfloor)
-	return jnp.where(d < dcut, pixel_contacts(d, wa, wb, C, K), 0.0)
+# distance between copies on different walks, and the cut above which a distance counts as that
+OTHER_WALK = 1e12
+MAX_DIST = 1e10
 
-def contact_matrix(D, w, dcut=1e10, K=None, C=None):
+def pair_contacts(d, wa, wb, C=None, dfloor=1e-3, K=None):
+	"""pixel_contacts(d, wa, wb, C); 0 for pairs on different walks (d = OTHER_WALK). Hard
+	cut: a smooth gate 1 / (1 + (d / MAX_DIST)^4) lowers cis at 268 Mb by 5e-7 against R"""
+	d = jnp.maximum(d, dfloor)
+	return jnp.where(d < MAX_DIST, pixel_contacts(d, wa, wb, C, K), 0.0)
+
+def contact_matrix(D, w, K=None, C=None):
 	"""per tile-copy pair contacts M[u,v] (symmetric, no mult/depth). D: (ntc,ntc) distances in
 	bp, w: (ntc,) widths, C: (ntc,ntc) circle length of pairs on one cycle (0 otherwise; None:
 	all linear), see tc_circ()."""
 	wp = w[:, None] * w[None, :]
 	eye = jnp.eye(w.shape[0], dtype=bool)
 	Ds = jnp.where(eye, 1.0, D)  # keep the unused branch finite
-	off = pair_contacts(Ds, w[:, None], w[None, :], C, dcut, K=K)
+	off = pair_contacts(Ds, w[:, None], w[None, :], C, K=K)
 	return jnp.where(eye, diag_contacts(wp, K), off)
 
-def contact_model(D, w, tile_of_copy, w_tile, cn_tile, depth, dcut=1e10, K=None, C=None,
+def contact_model(D, w, tile_of_copy, w_tile, cn_tile, depth, K=None, C=None,
 	trans=None):
 	"""expected counts per reference tile pair (full symmetric ntile x ntile; the R map is its
 	upper triangle): value(p,q) = depth/2 * [ sum_{u in p, v in q} M[u,v] + bg_pq ]. bg_pq =
 	w_p w_q rho cn_p cn_q (constant background), or num_p num_q / Q with trans = (num, Q)
 	(conserved background, trans_model())"""
 	K = K or get_constants()
-	M = contact_matrix(D, w, dcut, K, C)
+	M = contact_matrix(D, w, K, C)
 	ntile = w_tile.shape[0]
 	seg = lambda X: jax.ops.segment_sum(X, tile_of_copy, num_segments=ntile)
 	R = seg(seg(M).T).T
@@ -640,39 +621,49 @@ def _seg_cis(x1, x2, L, cyc, K):
 	return jnp.where(cyc, (x2 - x1) * 2 * _Fc(L / 2, K), lin)
 
 def trans_model(hic, kar, K=None):
-	"""(num per tile, Q, s) of the conserved background (R/conserve.R; derivation and notation
-	~/public_html/reports/balanced_trans_model): M_IJ = K [(1 - alpha) c_IJ + alpha p_I p_J],
-	alpha p_I = w_I / G - (1 - alpha) f_I. G = copy-bp of the genome (walks + 2 reference copies
-	outside the graph), Gc = all cis ends of the genome (kernel cis >= 10 kb + E per copy-bp
-	below), f_I = cis ends of the copies of tile I / Gc, c_IJ = C_IJ / Gc (C = the kernel's walk
-	contacts, the cis part of the tile map). The map is s [C + num_p num_q / Q]: num = alpha p_I,
-	s = K (1 - alpha) / Gc and Q = alpha (1 - alpha) / Gc, so that s C = K (1 - alpha) c and
-	s num_p num_q / Q = K alpha p_p p_q (K =
-	contact_ends_per_bp_1x x depth x G). s = nan if any tile has alpha p_I < 0 (fastKar: error
-	negative_trans), so the state scores +inf."""
+	"""the conserved background of a wiring, as (num, Q, s): the expected tile map is
+	    s * (C_IJ + num_I num_J / Q),   C = cis contacts between the copies of tiles I and J.
+
+	Every copy-bp of the genome has the same total number of contacts, and a fraction alpha of
+	all contacts is background. Tiles with fewer cis contacts therefore get more background
+	(port of R/conserve.R; derivation and notation ~/public_html/reports/balanced_trans_model):
+	    M_IJ = K [(1 - alpha) c_IJ + alpha p_I p_J],   alpha p_I = w_I / G - (1 - alpha) f_I
+	  G     copy-bp of the genome: the walks plus 2 reference copies outside the graph
+	  Gc    all cis ends of the genome: kernel cis >= 10 kb, plus E per copy-bp below 10 kb
+	  w_I   copy-bp of tile I
+	  f_I   cis ends of the copies of tile I / Gc
+	  c_IJ  C_IJ / Gc
+	  K     contact_ends_per_bp_1x * depth * G
+	The returned values are num_I = alpha p_I, Q = alpha (1 - alpha) / Gc, s = K (1 - alpha) /
+	Gc. G does not depend on the wiring but Gc and f_I do, so a move changes every pixel of the
+	map.
+
+	s = nan if any tile has alpha p_I < 0 (fastKar: error negative_trans), so the state scores
+	+inf."""
 	if not np.isfinite(hic.alpha):
 		raise ValueError('the problem folder has no background fraction (conserve.csv): '
 			're-export with fastKar::prep_data_for_py(), or use conserve=False')
 	K = K or get_constants()
-	al = hic.alpha
+	alpha = hic.alpha
 	E = K['conserve_E']
-	a, z = kar.coord[0::2], kar.coord[1::2]
-	x1, x2 = jnp.minimum(a, z), jnp.maximum(a, z)
+	# every half-node copy as a segment [x1, x2] of its walk
+	left, right = kar.coord[0::2], kar.coord[1::2]
+	x1, x2 = jnp.minimum(left, right), jnp.maximum(left, right)
 	G = jnp.sum(x2 - x1) + hic.G_out
 	Gc = jnp.sum(_seg_cis(x1, x2, kar.L[0::2], kar.iscyc[0::2], K)) + hic.cis_out + E * G
-	e0 = 2 * jnp.asarray(hic.tc_uid)
-	w = jnp.asarray(hic.tc_w)
-	c0, c1 = kar.coord[e0], kar.coord[e0 + 1]
-	xc = c0 + jnp.sign(c1 - c0) * jnp.asarray(hic.offL)  # tile-copy centre along its walk
-	# f_i of every tile copy
-	f = (_seg_cis(xc - w / 2, xc + w / 2, kar.L[e0], kar.iscyc[e0], K) + E * w) / Gc
-	# alpha p_I
-	ap = jax.ops.segment_sum(w / G - (1 - al) * f, jnp.asarray(hic.tc_tile),
+	# every tile copy: its centre along the walk, and its cis ends / Gc
+	left_end = 2 * jnp.asarray(hic.tc_uid)
+	width = jnp.asarray(hic.tc_w)
+	left, right = kar.coord[left_end], kar.coord[left_end + 1]
+	centre = left + jnp.sign(right - left) * jnp.asarray(hic.offL)
+	f_copy = (_seg_cis(centre - width / 2, centre + width / 2, kar.L[left_end],
+		kar.iscyc[left_end], K) + E * width) / Gc
+	alpha_p = jax.ops.segment_sum(width / G - (1 - alpha) * f_copy, jnp.asarray(hic.tc_tile),
 		num_segments=hic.ntile)
-	wI = jnp.asarray(hic.tile_cn * hic.tile_w)  # w_I = copy-bp of tile I
-	s = K['contact_ends_per_bp_1x'] * hic.depth * G * (1 - al) / Gc
-	s = jnp.where(jnp.any(ap < -1e-9 * wI / G), jnp.nan, s)
-	return ap, al * (1 - al) / Gc, s
+	w_tile = jnp.asarray(hic.tile_cn * hic.tile_w)
+	s = K['contact_ends_per_bp_1x'] * hic.depth * G * (1 - alpha) / Gc
+	s = jnp.where(jnp.any(alpha_p < -1e-9 * w_tile / G), jnp.nan, s)
+	return alpha_p, alpha * (1 - alpha) / Gc, s
 
 def full_bins(hic, mu, kar, K=None):
 	"""expected bin map from the unscaled cis bin map mu (nll_term(conserve=True)'s aux[0])
@@ -681,12 +672,15 @@ def full_bins(hic, mu, kar, K=None):
 	return s * (mu + trans_bins(hic, num, Q))
 
 def trans_bins(hic, num, Q):
-	"""to_bins() of the background tile map num_p num_q / Q (without the scale s),
-	directly on the bins"""
-	nb = jax.ops.segment_sum(num, jnp.asarray(hic.bin_of_tile), num_segments=hic.nbin)
-	dg = jax.ops.segment_sum(num ** 2, jnp.asarray(hic.bin_of_tile), num_segments=hic.nbin)
-	B = nb[:, None] * nb[None, :]
-	return B.at[jnp.arange(hic.nbin), jnp.arange(hic.nbin)].set((jnp.diag(B) + dg) / 2) / Q
+	"""the background num_I num_J / Q summed into bins: to_bins() of that tile map (without the
+	scale s), but from sums per bin, without building the tile map"""
+	bin_of_tile = jnp.asarray(hic.bin_of_tile)
+	bin_sum = jax.ops.segment_sum(num, bin_of_tile, num_segments=hic.nbin)
+	bin_sum_sq = jax.ops.segment_sum(num ** 2, bin_of_tile, num_segments=hic.nbin)
+	B = bin_sum[:, None] * bin_sum[None, :]
+	# a diagonal bin counts each of its tile pairs once
+	return B.at[jnp.arange(hic.nbin), jnp.arange(hic.nbin)].set(
+		(jnp.diag(B) + bin_sum_sq) / 2) / Q
 
 #### Hi-C data + likelihood
 
@@ -730,8 +724,9 @@ class HiC:
 		h.x_obs[gm['i'].values - 1, gm['j'].values - 1] = np.round(gm['value'].values)
 		h.depth = float(pd.read_csv(folder + 'depth.csv')['x'].iloc[0])
 		h.purity = float(pd.read_csv(folder + 'purity.csv')['x'].iloc[0])
-		# conserved background: alpha, and the genome outside the graph's nodes; nan (conserve=False
-		# only) without conserve.csv or in exports of the removed trans.ratio model
+		# conserved background: alpha, and the genome outside the graph's nodes; nan
+		# (conserve=False only) without conserve.csv or in exports of the removed
+		# trans.ratio model
 		cv = rd('conserve') if os.path.exists(folder + 'conserve.csv') else {}
 		h.alpha, h.cis_out, h.G_out = (float(cv[k].iloc[0]) if k in cv else float('nan')
 			for k in ('alpha', 'cis_out', 'G_out'))
@@ -739,42 +734,50 @@ class HiC:
 		return h
 
 def nb_logpmf(x, mu, theta):
-	mu_s = jnp.where(mu > 0, mu, 1.0)
-	p = theta / (theta + mu_s)
-	lp = gammaln(x + theta) - gammaln(theta) - gammaln(x +
+	"""log probability of count x under a negative binomial with mean mu and dispersion theta; 0
+	where mu <= 0, as R compdats()"""
+	mu_safe = jnp.where(mu > 0, mu, 1.0)
+	p = theta / (theta + mu_safe)
+	logp = gammaln(x + theta) - gammaln(theta) - gammaln(x +
 		1) + theta * jnp.log(p) + x * jnp.log1p(-p)
-	return jnp.where(mu > 0, lp, 0.0)  # R compdats: logprob[y == 0] = 0
+	return jnp.where(mu > 0, logp, 0.0)
 
 def to_bins(hic, Y):
 	"""tile map Y (full symmetric ntile x ntile, R map = upper triangle) -> full symmetric nbin
 	x nbin map whose upper triangle is rebin_matrix() of Y's: off-diagonal bin pairs sum all
 	tile pairs (p in A, q in B); a diagonal bin sums its tile pairs p <= q once (= (sum_{p,q in
 	A} Y + trace_A) / 2)."""
-	bot = jnp.asarray(hic.bin_of_tile)
-	nb = hic.nbin
-	seg = lambda X: jax.ops.segment_sum(X, bot, num_segments=nb)
-	B = seg(seg(Y).T).T
-	d = (jnp.diag(B) + seg(jnp.diag(Y))) / 2
-	return B.at[jnp.arange(nb), jnp.arange(nb)].set(d)
+	bin_of_tile = jnp.asarray(hic.bin_of_tile)
+	nbin = hic.nbin
+	sum_rows = lambda X: jax.ops.segment_sum(X, bin_of_tile, num_segments=nbin)
+	B = sum_rows(sum_rows(Y).T).T
+	diagonal = (jnp.diag(B) + sum_rows(jnp.diag(Y))) / 2
+	return B.at[jnp.arange(nbin), jnp.arange(nbin)].set(diagonal)
 
-def tc_dist(hic, kar, I, J, bigdist=1e12):
-	"""distances between tile copies I and J (index arrays, broadcast) on the wiring kar: min
-	over the 4 end pairings of offset + end-end distance along the shared walk (shorter way
-	round a cycle; bigdist between walks); |difference of offsets| within one half copy; 0 for I
-	== J"""
+def tc_dist(hic, kar, I, J):
+	"""distances (bp) between tile copies I and J (index arrays, broadcast) on the wiring kar.
+
+	The distance from a tile copy to the two ends of its half-copy is fixed (offL, offR). So the
+	way from I to J is: I to an end of its half, along the walk to an end of J's half, then to
+	J. Of the 4 choices of ends the shortest is the real one, the others run through a tile
+	twice. On a cycle the shorter way round counts; OTHER_WALK between walks. Two copies on the
+	same half: difference of their offsets. I == J: 0."""
 	uid = jnp.asarray(hic.tc_uid)
-	oL = jnp.asarray(hic.offL)
-	oR = jnp.asarray(hic.offR)
-	def ed(e1, e2):
+	to_left = jnp.asarray(hic.offL)
+	to_right = jnp.asarray(hic.offR)
+	def end_dist(e1, e2):
 		d = jnp.abs(kar.coord[e1] - kar.coord[e2])
 		d = jnp.where(kar.iscyc[e1], jnp.minimum(d, kar.L[e1] - d), d)
-		d = jnp.where(kar.wid[e1] == kar.wid[e2], d, bigdist)
+		d = jnp.where(kar.wid[e1] == kar.wid[e2], d, OTHER_WALK)
 		return jnp.where(e1 == e2, 0.0, d)
-	Li, Ri, Lj, Rj = 2 * uid[I], 2 * uid[I] + 1, 2 * uid[J], 2 * uid[J] + 1
-	m = jnp.minimum(jnp.minimum(ed(Li, Lj) + oL[I] + oL[J], ed(Ri, Rj) + oR[I] + oR[J]),
-		jnp.minimum(ed(Li, Rj) + oL[I] + oR[J],
-			ed(Ri, Lj) + oR[I] + oL[J]))
-	d = jnp.where(uid[I] == uid[J], jnp.abs(oL[I] - oL[J]), m)
+	left_I, right_I, left_J, right_J = (2 * uid[I], 2 * uid[I] + 1, 2 * uid[J],
+		2 * uid[J] + 1)
+	shortest = jnp.minimum(
+		jnp.minimum(end_dist(left_I, left_J) + to_left[I] + to_left[J],
+			end_dist(right_I, right_J) + to_right[I] + to_right[J]),
+		jnp.minimum(end_dist(left_I, right_J) + to_left[I] + to_right[J],
+			end_dist(right_I, left_J) + to_right[I] + to_left[J]))
+	d = jnp.where(uid[I] == uid[J], jnp.abs(to_left[I] - to_left[J]), shortest)
 	return jnp.where(I == J, 0.0, d)
 
 def tc_circ(hic, kar, I, J):
@@ -784,7 +787,7 @@ def tc_circ(hic, kar, I, J):
 	ei, ej = e[I], e[J]
 	return jnp.where(kar.iscyc[ei] & (kar.wid[ei] == kar.wid[ej]), kar.L[ei], 0.0)
 
-def expected_map(hic, kar, dcut=1e10, conserve=True):
+def expected_map(hic, kar, conserve=True):
 	"""expected counts, full symmetric tile x tile map (R map = upper triangle), for the wiring
 	kar; conserve: conserved background, else constant (as forward_simulate(conserve =))"""
 	a = jnp.arange(len(hic.tc_uid))
@@ -795,143 +798,158 @@ def expected_map(hic, kar, dcut=1e10, conserve=True):
 		depth, trans = 2 * s, (num, Q)
 	return contact_model(tc_dist(hic, kar, I, J), jnp.asarray(hic.tc_w),
 		jnp.asarray(hic.tc_tile), jnp.asarray(hic.tile_w), jnp.asarray(hic.tile_cn),
-		depth, dcut, C=tc_circ(hic, kar, I, J), trans=trans)
+		depth, C=tc_circ(hic, kar, I, J), trans=trans)
 
 def score_pixels(hic, diag=False):
-	"""upper-triangle pixels that are scored: both bins kept
-	(hic.bin_keep), diagonal only if diag; if hic.pix_mask is set (nbin x nbin bool, symmetric;
-	e.g. amplicon x off-amplicon bins), only pixels where it is True"""
+	"""upper-triangle pixels that are scored: both bins kept (hic.bin_keep), diagonal only if
+	diag"""
 	k = np.asarray(hic.bin_keep, bool)
-	P = np.triu(np.ones((hic.nbin, hic.nbin), bool), 0 if diag else 1) & k[:, None] & k[None, :]
-	pm = getattr(hic, 'pix_mask', None)
-	return P if pm is None else P & np.asarray(pm, bool)
+	upper = np.triu(np.ones((hic.nbin, hic.nbin), bool), 0 if diag else 1)
+	return upper & k[:, None] & k[None, :]
 
 def nll_of_bins(hic, mu, theta=2.0, weighted=True, diag=False):
-	"""compmaps conventions: NB NLL of the bin map mu over the upper triangle, pixel weight
-	widthprod / area0 (area0 = median(bin width)^2; weighted=False: 1), observed counts rounded
-	(HiC.load). diag: include the diagonal (self-)pixels (compmaps(if.diag = TRUE)); default
-	False (= compmaps(if.diag = FALSE)). Only pixels between kept bins
-	(hic.bin_keep; = compmaps(mask = keep)). +inf if any bin pair of the map (scored or not) has
-	a negative or nan expected count (negative background, trans_model());
-	the search rejects such states (nb_logpmf gives them log p = 0)"""
-	w = hic.bin_w
+	"""NLL of the observed counts under the expected bin map mu, as compmaps(): negative
+	binomial, upper triangle, pixels between kept bins (hic.bin_keep), pixel weight = its area /
+	area0 (area0 = median(bin width)^2; weighted=False: 1), observed counts rounded (HiC.load).
+	diag: also score the diagonal pixels (compmaps(if.diag = TRUE)).
+	+inf if any bin pair of the map (scored or not) has a negative or nan expected count
+	(negative background, trans_model()): the search then rejects the state. nb_logpmf alone
+	would give such pixels log p = 0, a perfect score."""
+	width = hic.bin_w
 	n = hic.nbin
-	wp = jnp.asarray(w[:, None] * w[None, :]) / np.median(w) ** 2 if weighted else jnp.ones((n,
-		n))
-	tri = jnp.asarray(score_pixels(hic, diag))
-	L = -jnp.sum(jnp.where(tri, wp * nb_logpmf(jnp.asarray(hic.x_obs), mu, theta), 0.0))
-	# nan: negative background
-	return jnp.where(jnp.any(mu < 0) | jnp.any(jnp.isnan(mu)), jnp.inf, L)
+	weight = (jnp.asarray(width[:, None] * width[None, :]) / np.median(width) ** 2
+		if weighted else jnp.ones((n, n)))
+	scored = jnp.asarray(score_pixels(hic, diag))
+	total = -jnp.sum(jnp.where(scored, weight * nb_logpmf(jnp.asarray(hic.x_obs), mu, theta),
+		0.0))
+	return jnp.where(jnp.any(mu < 0) | jnp.any(jnp.isnan(mu)), jnp.inf, total)
 
 def nll(g, hic, b, theta=2.0, weighted=True, conserve=True, diag=False):
 	"""full NLL of the wiring b on the data bins"""
 	return nll_of_bins(hic, to_bins(hic, expected_map(hic, kar(g, b), conserve=conserve)),
 		theta, weighted, diag)
 
-def nll_term(g, hic, dcut=1e10, theta=2.0, weighted=True,
+def nll_term(g, hic, theta=2.0, weighted=True,
 	caps=(64, 128, 256, 512, 1024, 2048, 4096), conserve=True, diag=False):
-	"""the exact NLL as an incremental Term; aux = (mu = full symmetric expected BIN map
-	(diagonal = the bin's upper-triangle sum), nll). A move swaps b[i], b[j] for two rows of one
-	node. Only the walks through those rows change, and the set S of tile copies on them is the
-	same before and after. Copies on different walks have no contacts (beyond the constant
-	interchromosomal background), so only copy pairs in S x S change, hence only tile pairs
-	within tiles(S): the update costs O(|S|^2) instead of O(ntc^2). S is gathered into a
-	fixed-capacity buffer chosen by lax.switch over a ladder of capacities (so the update cannot
-	be vmapped efficiently); the change of the tile map is summed into the bins of tiles(S)
-	(to_bins).
-	conserve: conserved background. Every move changes Q and s, hence every pixel, so aux[0] is
-	the unscaled CIS bin map (updated as above) and each update rebuilds the background
-	(trans_bins) and the full NLL (exact). conserve=False: constant background, only the changed
-	pixels are rescored.
-	diag: score the diagonal (self-)pixels too (default False, as nll_of_bins)."""
+	"""the exact NLL as an incremental Term: how a move is scored without recomputing the map.
+
+	A move swaps b[i] and b[j], two rows of one node.
+	  1. Only the one or two walks through these rows change. They exchange pieces, so the set S
+	     of tile copies on them is the same before and after.
+	  2. Copies on different walks have no cis contacts. So cis contacts change only between
+	  copies
+	     that are both in S: |S|^2 pairs instead of all pairs of tile copies.
+	  3. These pairs are computed on the old and on the new wiring (contacts_change()), and the
+	     difference is summed into tiles, then bins, and added to the stored map.
+	  4. The NLL. conserve=False (constant background): only the changed pixels are rescored.
+	     conserve=True: the background of every tile depends on the cis contacts of the whole
+	     genome (trans_model()), so every pixel changes. The stored map is then the cis part
+	     alone, and each move rebuilds the background and rescores all pixels. Still exact, and
+	     steps 1-3 still avoid the costly part.
+
+	aux = (stored map, NLL). Stored map: full symmetric bin map (diagonal = the bin's
+	upper-triangle sum); conserve=False: the expected counts, conserve=True: cis only, without
+	the scale s.
+	caps: compiled code needs arrays of fixed size, so S is put into the smallest of these sizes
+	that holds it, padded; one version of the code is compiled per size, and lax.switch picks
+	one (so the update cannot be vmapped efficiently).
+	diag: score the diagonal pixels too (default False, as nll_of_bins)."""
 	K = get_constants()
 	var_a = jnp.asarray(g.var_a)
-	ntc = len(hic.tc_uid)
+	n_copies = len(hic.tc_uid)
 	ntile = hic.ntile
 	nbin = hic.nbin
-	# conserve: the cis map is kept unscaled (the scale depends on the wiring)
-	hd = 1.0 if conserve else 0.5 * hic.depth
-	Lu = jnp.asarray(2 * hic.tc_uid)
-	tc_w = jnp.asarray(hic.tc_w)
-	tile_of = jnp.asarray(hic.tc_tile)
-	w = hic.bin_w
-	wp = jnp.asarray(w[:, None] * w[None,
-		:] / np.median(w) ** 2) if weighted else jnp.ones((nbin, nbin))
-	x = jnp.asarray(hic.x_obs)
-	P = jnp.asarray(score_pixels(hic, diag))  # scored pixels (kept bins; diagonal only if diag)
-	# padded tile index ntile -> padded bin nbin
-	bin_ext = jnp.asarray(np.append(hic.bin_of_tile, nbin))
-	caps = [c for c in sorted(caps) if c < ntc] + [ntc]
+	map_scale = 1.0 if conserve else 0.5 * hic.depth
+	left_end = jnp.asarray(2 * hic.tc_uid)
+	copy_width = jnp.asarray(hic.tc_w)
+	tile_of_copy = jnp.asarray(hic.tc_tile)
+	bin_width = hic.bin_w
+	weight = (jnp.asarray(bin_width[:, None] * bin_width[None, :] / np.median(bin_width) ** 2)
+		if weighted else jnp.ones((nbin, nbin)))
+	observed = jnp.asarray(hic.x_obs)
+	scored = jnp.asarray(score_pixels(hic, diag))
+	# padding: unused slots hold tile ntile and bin nbin, which do not exist and are dropped
+	bin_of_tile = jnp.asarray(np.append(hic.bin_of_tile, nbin))
+	caps = [c for c in sorted(caps) if c < n_copies] + [n_copies]
 	caps_arr = jnp.asarray(caps)
 
-	def branch(c):
+	def contacts_change(size):
+		"""steps 2-4 for up to `size` affected tile copies"""
 		def f(args):
-			mask, cnt, ko, kn, mu = args
-			S = jnp.nonzero(mask, size=c, fill_value=0)[0]
-			valid = jnp.arange(c) < cnt
+			affected, n_affected, kar_old, kar_new, stored = args
+			S = jnp.nonzero(affected, size=size, fill_value=0)[0]
+			used = jnp.arange(size) < n_affected  # the rest is padding
 			I, J = S[:, None], S[None, :]
-			wS = tc_w[S]
-			dM = (contact_matrix(tc_dist(hic, kn, I, J), wS, dcut, K,
-				tc_circ(hic, kn, I, J))
+			widths = copy_width[S]
+			change = (contact_matrix(tc_dist(hic, kar_new, I, J), widths, K,
+				tc_circ(hic, kar_new, I, J))
 				-
-				contact_matrix(tc_dist(hic, ko, I, J), wS, dcut, K,
-					tc_circ(hic, ko, I, J)))
-			dM = jnp.where(valid[:, None] & valid[None, :], dM, 0.0)
-			tS = jnp.where(valid, tile_of[S], ntile)
-			T = jnp.unique(tS, size=c, fill_value=ntile)
-			loc = jnp.searchsorted(T, tS)
-			# tile map change on T x T
-			dmu = hd * jnp.zeros((c, c)).at[loc[:, None], loc[None, :]].add(dM,
-				mode='drop')
-			# sum into bins: off-diagonal bin pairs take every tile pair, a diagonal bin
-			# its pairs p <= q once
-			tb = bin_ext[T]
-			U = jnp.unique(tb, size=c, fill_value=nbin)
-			lb = jnp.searchsorted(U, tb)
-			dB = jnp.zeros((c, c)).at[lb[:, None], lb[None, :]].add(dmu, mode='drop')
-			dd = (jnp.diag(dB) +
-				jnp.zeros(c).at[lb].add(jnp.diag(dmu), mode='drop')) / 2
-			dB = dB.at[jnp.arange(c), jnp.arange(c)].set(dd)
-			p, q = U[:, None], U[None, :]
-			pc, qc = jnp.minimum(p, nbin - 1), jnp.minimum(q, nbin - 1)
-			ok = (p < nbin) & (q < nbin) & P[pc, qc]
-			if conserve:  # NLL recomputed in full in update()
-				return 0.0, mu.at[p, q].add(dB, mode='drop')
-			mo = mu[pc, qc]
-			xx = x[pc, qc]
-			dnll = -jnp.sum(jnp.where(ok,
-				wp[pc,
-					qc] * (nb_logpmf(xx, mo + dB, theta) -
-					nb_logpmf(xx, mo, theta)), 0.0))
-			return dnll, mu.at[p, q].add(dB, mode='drop')
+				contact_matrix(tc_dist(hic, kar_old, I, J), widths, K,
+					tc_circ(hic, kar_old, I, J)))
+			change = jnp.where(used[:, None] & used[None, :], change, 0.0)
+
+			# copies -> tiles: a small map over the tiles that occur in S
+			tile = jnp.where(used, tile_of_copy[S], ntile)
+			tiles = jnp.unique(tile, size=size, fill_value=ntile)
+			row = jnp.searchsorted(tiles, tile)
+			tile_change = map_scale * jnp.zeros((size, size)).at[row[:, None],
+				row[None, :]].add(change, mode='drop')
+
+			# tiles -> bins, as to_bins(): a diagonal bin counts its tile pairs once
+			bin_ = bin_of_tile[tiles]
+			bins = jnp.unique(bin_, size=size, fill_value=nbin)
+			row = jnp.searchsorted(bins, bin_)
+			bin_change = jnp.zeros((size, size)).at[row[:, None],
+				row[None, :]].add(tile_change, mode='drop')
+			diagonal = (jnp.diag(bin_change) +
+				jnp.zeros(size).at[row].add(jnp.diag(tile_change), mode='drop')) / 2
+			bin_change = bin_change.at[jnp.arange(size), jnp.arange(size)].set(diagonal)
+
+			# the changed pixels p, q; p_in, q_in: padding moved inside the map
+			p, q = bins[:, None], bins[None, :]
+			p_in, q_in = jnp.minimum(p, nbin - 1), jnp.minimum(q, nbin - 1)
+			rescore = (p < nbin) & (q < nbin) & scored[p_in, q_in]
+			if conserve:  # update() computes the NLL
+				return 0.0, stored.at[p, q].add(bin_change, mode='drop')
+			before = stored[p_in, q_in]
+			counts = observed[p_in, q_in]
+			nll_change = -jnp.sum(jnp.where(rescore,
+				weight[p_in,
+					q_in] * (nb_logpmf(counts, before + bin_change, theta) -
+					nb_logpmf(counts, before, theta)), 0.0))
+			return nll_change, stored.at[p, q].add(bin_change, mode='drop')
 		return f
-	branches = [branch(c) for c in caps]
+	versions = [contacts_change(size) for size in caps]
 
-	full = lambda mu_cis, kar: full_bins(hic, mu_cis, kar, K)
+	def full_nll(cis, kar):
+		return nll_of_bins(hic, full_bins(hic, cis, kar, K), theta, weighted, diag)
+
 	def init(kar):
-		if conserve:  # aux[0] = unscaled cis map
-			a = jnp.arange(ntc)
-			I, J = a[:, None], a[None, :]
-			mu = to_bins(hic,
-				contact_model(tc_dist(hic, kar, I, J), tc_w, tile_of,
-					jnp.asarray(hic.tile_w), jnp.asarray(hic.tile_cn), 2.0,
-					dcut,
-					K=K,
-					C=tc_circ(hic, kar, I, J), trans=(jnp.zeros(ntile), 1.0)))
-			return mu, nll_of_bins(hic, full(mu, kar), theta, weighted, diag)
-		mu = to_bins(hic, expected_map(hic, kar, dcut, conserve))
-		return mu, nll_of_bins(hic, mu, theta, weighted, diag)
-	def update(aux, ko, kn, i, j):
-		tcw = ko.wid[Lu]
-		mask = (tcw == ko.wid[var_a[i]]) | (tcw == ko.wid[var_a[j]])
-		cnt = mask.sum()
-		dnll, mu2 = jax.lax.switch(jnp.searchsorted(caps_arr, cnt), branches,
-			(mask, cnt, ko, kn, aux[0]))
-		if conserve:
-			return mu2, nll_of_bins(hic, full(mu2, kn), theta, weighted, diag)
-		return mu2, aux[1] + dnll
-	return Term(init, lambda aux: aux[1], update)
+		if not conserve:
+			mu = to_bins(hic, expected_map(hic, kar, conserve))
+			return mu, nll_of_bins(hic, mu, theta, weighted, diag)
+		a = jnp.arange(n_copies)
+		I, J = a[:, None], a[None, :]
+		# depth 2 and no background: contact_model() then returns the plain cis sums
+		cis = to_bins(hic,
+			contact_model(tc_dist(hic, kar, I, J), copy_width, tile_of_copy,
+				jnp.asarray(hic.tile_w), jnp.asarray(hic.tile_cn), 2.0, K=K,
+				C=tc_circ(hic, kar, I, J), trans=(jnp.zeros(ntile), 1.0)))
+		return cis, full_nll(cis, kar)
 
+	def update(aux, kar_old, kar_new, i, j):
+		# step 1: the tile copies on the walks through rows i and j
+		walk_of_copy = kar_old.wid[left_end]
+		affected = ((walk_of_copy == kar_old.wid[var_a[i]]) |
+			(walk_of_copy == kar_old.wid[var_a[j]]))
+		n_affected = affected.sum()
+		version = jnp.searchsorted(caps_arr, n_affected)
+		nll_change, stored = jax.lax.switch(version, versions,
+			(affected, n_affected, kar_old, kar_new, aux[0]))
+		if conserve:
+			return stored, full_nll(stored, kar_new)
+		return stored, aux[1] + nll_change
+	return Term(init, lambda aux: aux[1], update)
 
 def distinct_karyotypes(g, top, k):
 	"""the k lowest-E entries of top (pairs (E, b)) that are distinct karyotypes: list of

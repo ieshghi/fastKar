@@ -1,5 +1,5 @@
 """problem.py reproduces regression.json (frozen from the old modules); expected map == the dense
-references (walk traversal, Floyd-Warshall; tests/reference.py); Graph.from_tables == Graph.load."""
+references (walk traversal, Floyd-Warshall; tests/reference.py)."""
 import os, sys, json, shutil, tempfile
 import numpy as np, pandas as pd
 import jax, jax.numpy as jnp
@@ -111,23 +111,7 @@ check('expected_map == dense reference', all(close(pr.expected_map(h, pr.kar(g, 
 	ref.map_from_enddist(h, ref.walkdist(g, b),
 		C=pr.tc_circ(h, pr.kar(g, b), _all[:, None], _all[None, :]))) for b in bs[:3]))
 
-# (c) from_tables vs load
-nd = pd.read_csv(folder + '/nodes.csv', index_col=0).sort_values('unique.id')
-nodes = pd.DataFrame([dict(node_id=n, cn=int((q['side'] == 'left').sum()),
-	width=q[q['side'] == 'left']['width'].iloc[0] +
-	q[q['side'] == 'right']['width'].iloc[0]) for n, q in nd.groupby('node_id', sort=True)])
-J = [dict(n1=int(g.node_of_uid[a]), side1='right' if g.side_of_uid[a] else 'left',
-	n2=int(g.node_of_uid[c]), side2='right' if g.side_of_uid[c] else 'left',
-	cn=1) for a, c in g.ext]
-g2 = pr.Graph.from_tables(nodes, pd.DataFrame(J))
-same = all(np.array_equal(getattr(g, k), getattr(g2, k)) for k in
-	['nu', 'node_of_uid', 'side_of_uid', 'width_uid', 'ext', 'inner_fixed', 'cn',
-		'start', 'var_a', 'lp0', 'moves', 'move_node'])
-same &= g.var_nodes.keys() == g2.var_nodes.keys() and all(np.array_equal(g.var_nodes[n][i],
-	g2.var_nodes[n][i]) for n in g.var_nodes for i in (0, 1))
-check('from_tables == load (Graph arrays)', same)
-
-# (d) graph-only folder
+# (c) graph-only folder
 with tempfile.TemporaryDirectory() as d:
 	for f in ['nodes', 'internal_edges', 'external_edges']:
 		shutil.copy(f'{folder}/{f}.csv', d)

@@ -11,7 +11,6 @@ infer_karyotype(
   pix.size = 1e+06,
   target_region = NULL,
   ploidy = 2,
-  purity = 1,
   method = c("mcmc", "greedy"),
   chains = 16,
   steps = 20000,
@@ -56,9 +55,8 @@ resolution read.}
 
 \item{target_region}{GRanges to fit; default: the whole graph (streduce(gg$nodes$gr)).}
 
-\item{ploidy}{CN outside the graph's nodes, for the depth estimate from an .mcool.}
-
-\item{purity}{only 1 is supported.}
+\item{ploidy}{CN outside the graph's nodes, for the depth estimate from an .mcool with conserve =
+FALSE. Not used otherwise.}
 
 \item{method}{'mcmc' (independent chains at T = 1) or 'greedy' (T = 0).}
 

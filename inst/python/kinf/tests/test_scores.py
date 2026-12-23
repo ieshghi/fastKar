@@ -39,13 +39,12 @@ h.bin_keep[-1] = False
 A = np.zeros(h.nbin, bool)
 A[gene_bin:gene_bin + 3] = True
 A &= h.bin_keep
-roles = dict(chr=np.zeros(h.nbin, int), A=A, B=~A & h.bin_keep)
 rng = np.random.default_rng(1)
 cov = dict(v=copy_bp * 2e-5 * rng.uniform(0.6, 1.4, h.nbin), kcbp=copy_bp, lam=2e-5)
 theta = 7.0
 
 # 1. amplicon_nb == v_a v_b M_ab / (lam cn_a lam cn_b) of the dense expected map, scipy's NB
-T, d = sc.amplicon_nb(g, h, roles, cov, theta, info=True)
+T, d = sc.amplicon_nb(g, h, A, cov, theta, info=True)
 rows = np.nonzero(A)[0]
 cols = np.nonzero(~A & h.bin_keep & (copy_bp > 0))[0]
 check('amplicon_nb: rows and columns', (d['rows'] == rows).all() and (d['cols'] == cols).all())
@@ -170,7 +169,7 @@ try:
 	# the columns count as another chromosome, so that all of them are quiet
 	bins['seqnames'] = np.where(A, '1', '2')
 	bins.to_csv(p + '/bins.csv')
-	pd.DataFrame(dict(bin=range(h.nbin), chr=(~A).astype(int), A=A, B=roles['B'])).to_csv(
+	pd.DataFrame(dict(bin=range(h.nbin), chr=(~A).astype(int), A=A, B=~A & h.bin_keep)).to_csv(
 		p + '/roles.csv', index=False)
 	pd.DataFrame(dict(bin=range(h.nbin), v=cov['v'], kcbp=copy_bp, lam=cov['lam'])).to_csv(
 		p + '/bin_coverage.csv', index=False)

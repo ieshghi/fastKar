@@ -23,8 +23,6 @@ infer_topology(
   seed = 0,
   save_wirings = FALSE,
   init = NULL,
-  score_bins = c("background", "all"),
-  rows = c("amplicon", "gene"),
   run = TRUE,
   device = c("auto", "gpu", "cpu"),
   gpu = NULL,
@@ -66,13 +64,6 @@ out/wirings.npy.}
 \item{init}{.npy of starting wirings, e.g. out/wirings.npy of an earlier run on the same graph
 (each chain starts from that chain's last wiring); NULL: uniformly random wirings.}
 
-\item{score_bins}{DEPRECATED, used by rows = 'gene' only: bins b of the contact vector y_ab:
-'background' or 'all' (every kept bin with CN > 0 but the amplicon bin).}
-
-\item{rows}{'amplicon': the NB score above. 'gene': DEPRECATED, a lognormal loss on the
-coverage-normalized contact vector y_ab = n_ab / (v_a v_b) of the gene's bin alone;
-call_integrations() does not take its fits.}
-
 \item{run}{FALSE: write the problem only.}
 
 \item{device, gpu, cores, python, verbose}{as infer_karyotype() (local backend only).}
@@ -80,7 +71,7 @@ call_integrations() does not take its fits.}
 \value{
 list(walks = best gWalk, trace = every chain and step (step, chain, nll,
 circular_fraction, ecdna_frac = acentric circular fraction), contacts = the gene bin's
-contacts per kept bin (rows = 'gene': per scored bin) (chr, start, end, x = n_ab, v =
+contacts per kept bin (chr, start, end, x = n_ab, v =
 v_b, obs = y_ab, pred = predicted y_ab of the best state), summary, bins = bin_table,
 workdir, out); run = FALSE: list(bins, workdir).
 }

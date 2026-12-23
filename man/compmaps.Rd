@@ -10,11 +10,9 @@ compmaps(
   theta = 2,
   ifsum = F,
   if.diag = F,
-  ifscale = F,
   mask = NULL,
   return_kl = F,
-  area0 = NULL,
-  maskzeros = F
+  area0 = NULL
 )
 }
 \arguments{
@@ -25,4 +23,9 @@ reference mask (GRanges / .rds path; kept_bins()): pixels with a dropped bin sco
 Per-pixel NB NLL (or KL) of map_exp under map_theory, both on map_exp's bins, each pixel weighted
 by its area width_i * width_j / area0. area0 defaults to the squared median bin width of map_exp,
 so on evenly spaced observed bins every weight is 1 (only partial bins differ)
+}
+\details{
+KL divergence between the Hi-C maps of two karyotypes a and b: simulate both with
+forward_simulate() on the same target_region and pix.size, then
+compmaps(map_a, map_b, return_kl = TRUE, ifsum = TRUE, area0 = pix.size^2)
 }

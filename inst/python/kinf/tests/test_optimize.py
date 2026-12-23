@@ -58,15 +58,10 @@ check('n_walks', ok1)
 check('n_circular', ok2)
 
 # 4. plain scores
-for vm in (False, True):
-	r = op.optimize(g, [sc.n_circular(g)], T=0.5, chains=4, steps=100, block=50, seed=2,
-		vmap=vm, log=quiet)
-	check(f'n_circular run vmap={vm} (best {r["best"]["E"]})',
-		np.isfinite(r['E']).all() and np.isfinite(r['best']['E']))
+r = op.optimize(g, [sc.n_circular(g)], T=0.5, chains=4, steps=100, block=50, seed=2, log=quiet)
+check(f'n_circular run (best {r["best"]["E"]})',
+	np.isfinite(r['E']).all() and np.isfinite(r['best']['E']))
 r = op.optimize(g, [sc.n_circular(g)], energy=lambda v: jnp.abs(v[0] - 3), T=0.3, chains=4,
 	steps=200, block=50, seed=3, history_every=25, log=quiet)
-check('energy function and history', np.isfinite(r['E']).all() and r['t_end'] == 200
+check('energy function and history', np.isfinite(r['E']).all() and r['summary']['steps'] == 200
 	and r['history']['E'].shape[0] == 4 * (1 + 8))
-r2 = op.optimize(g, [nl], chains=4, steps=100, block=50, seed=4, log=quiet)
-r3 = op.optimize(g, [nl], chains=4, steps=100, block=50, seed=4, init=r2, log=quiet)
-check('continuation', np.isfinite(r2['E']).all() and r3['t_end'] == 200)

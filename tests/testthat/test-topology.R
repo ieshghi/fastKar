@@ -45,10 +45,6 @@ fake_fit = function(theta = 20){
 	list(workdir = d, out = d, table = b)
 }
 
-test_that('infer_topology() scores the amplicon rows by default', {
-	expect_equal(eval(formals(infer_topology)$rows)[1], 'amplicon')
-})
-
 test_that('.read_npy reads a column-major array', {
 	x = array(1:24, c(2, 3, 4))
 	f = tempfile(fileext = '.npy')
@@ -79,5 +75,5 @@ test_that('call_integrations: p values are the NB tail at the fitted theta, Bonf
 })
 
 test_that('call_integrations: a fit without theta stops', {
-	expect_error(call_integrations(fake_fit(theta = NULL)), "rows = 'amplicon'")
+	expect_error(call_integrations(fake_fit(theta = NULL)), 'no NB theta')
 })

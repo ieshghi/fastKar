@@ -2,10 +2,11 @@
 exact NLL.
 
 Input: a problem folder written by prep_data_for_py() in R/inference.R (or from R, use
-infer_karyotype() in the same file, which writes the folder, calls this script and reads the result back as a
-gWalk). Output (OUT): gwalks.json (best karyotype: signed snode ids on the gGraph passed to
-prep_data_for_py, circular flags; read in R with read_kinf_gwalks()), summary.json, trace.tsv (best
-and every chain's NLL per block), best_b.npy; with --topk K > 1 also topk.json (the K best distinct
+infer_karyotype() in the same file, which writes the folder, calls this script and reads the result
+back as a gWalk). Output (OUT): gwalks.json (best karyotype: signed snode ids on the gGraph passed
+to prep_data_for_py, circular flags; read in R with read_kinf_gwalks()), summary.json, trace.tsv
+(best and every chain's NLL per block), best_b.npy; with --topk K > 1 also topk.json (the K best
+distinct
 karyotypes visited: list of {nll, snode.ids, circular}); with --history N > 0 also history.tsv (NLL
 of every chain every N proposals: steps, chain, nll; minus the truth NLL with --truth), for
 convergence plots.
@@ -13,17 +14,13 @@ convergence plots.
 Usage: python cli.py PROBLEM OUT [--method mcmc|greedy] [--chains 16] [--steps 20000] [--block 500]
 	   [--seed 0] [--device auto|gpu|cpu] [--truth] [--topk 1]
 	   [--history 0]
-	   [--init FILE] [--init-random 0] [--spec FILE] [--conserve 0] [--diag 0]
+	   [--init FILE] [--init-random 0] [--conserve 0] [--diag 0]
 --loss amplicon_rows: topology inference (R infer_topology()): the NB score of every amplicon bin
 against every bin off the amplicon (scores.amplicon_nb), read from the problem folder: roles.csv,
 bin_coverage.csv, amplicon_bin.txt, amplicon_nodes.txt; option --focus-share; see run_amplicon()
-for the search and its outputs. --loss amplicon (deprecated): the same search on the lognormal
-loss of the amplicon bin's contact vector (scores.amplicon_loss).
---spec FILE: Python file defining make(g, hic) -> dict(terms=..., energy=... optional) (see
-optimize.optimize); replaces the Hi-C NLL, the problem folder then needs only
-nodes/internal_edges/external_edges (hic = None); incompatible with --truth. CPU use is
-capped to FASTKAR_KINF_CORES CPUs (default 8; 0 = no cap) when problem.py is imported, before JAX
-starts.
+for the search and its outputs.
+CPU use is capped to FASTKAR_KINF_CORES CPUs (default 8; 0 = no cap) when problem.py is imported,
+before JAX starts.
 Run with PYTHONPATH unset (env -u PYTHONPATH); entries from PYTHONPATH are dropped from sys.path
 here as well.
 """
@@ -32,7 +29,7 @@ _pp = [os.path.abspath(p) for p in os.environ.get('PYTHONPATH', '').split(os.pat
 # foreign PYTHONPATH breaks numpy
 sys.path[:] = [p for p in sys.path if os.path.abspath(p or '.') not in _pp]
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import argparse, json, importlib.util
+import argparse, json
 
 def parse():
 	ap = argparse.ArgumentParser(
@@ -61,28 +58,20 @@ def parse():
 		help='with --init: leave the last N chains on random starts (control) [0]')
 	ap.add_argument('--history', type=int, default=0, metavar='N',
 		help='write the NLL of every chain every N proposals to history.tsv [0: off]')
-	ap.add_argument('--spec', metavar='FILE',
-		help='Python file defining make(g, hic) -> dict(terms=..., energy=... optional) '
-		'instead of the Hi-C NLL; the problem folder then needs no Hi-C files; '
-		'not with --truth')
 	ap.add_argument('--diag', type=int, default=0, choices=[0, 1],
 		help='1: also score the diagonal (self-)pixels [0]')
 	ap.add_argument('--conserve', type=int, default=1, choices=[0, 1],
 		help='1: contact-conserving background with the alpha of conserve.csv; 0: constant '
 		'background rate x CN x CN (as fastKar forward_simulate(conserve =)) [1]')
-	ap.add_argument('--loss', default='nll', choices=['nll', 'amplicon', 'amplicon_rows'],
-		help='nll: Hi-C NLL of the whole map (default); amplicon_rows: NB score of every amplicon '
-		'bin x every bin off the amplicon (needs the files of R infer_topology()); amplicon: '
-		'deprecated, lognormal loss of the amplicon bin contact vector')
+	ap.add_argument('--loss', default='nll', choices=['nll', 'amplicon_rows'],
+		help='nll: Hi-C NLL of the whole map (default); amplicon_rows: NB score of every '
+		'amplicon bin x every bin off the amplicon (needs the files of R infer_topology())')
 	ap.add_argument('--focus-share', type=float, default=0.75, metavar='F',
 		help='topology inference: share of proposals on amplicon nodes and nodes joined to '
 		'them [0.75]')
 	ap.add_argument('--save-wirings', type=int, default=0, choices=[0, 1],
 		help='topology inference: 1: write the wiring of every chain after each block to '
 		'wirings.npy [0]')
-	ap.add_argument('--score-bins', default='background', choices=['background', 'all'],
-		help='--loss amplicon only (deprecated): score the background bins (roles.csv B) or all '
-		'kept bins of the problem but the amplicon bin [background]')
 	ap.add_argument('--truth', action='store_true',
 		help='also score PROBLEM/truth_gwalks.json (simulations): NLL gap and exact '
 		'recovery')
@@ -90,12 +79,9 @@ def parse():
 
 def main():
 	a = parse()
-	if a.spec and (a.truth or a.conserve):
-		sys.exit('error: --spec cannot be combined with --truth or --conserve')
-	if a.loss != 'nll' and (a.spec or a.truth or
-		a.method != 'mcmc' or not a.conserve or a.diag):
-		sys.exit('error: --loss amplicon / amplicon_rows needs --method mcmc, --conserve 1 and '
-			'no --spec, --truth or --diag')
+	if a.loss != 'nll' and (a.truth or a.method != 'mcmc' or not a.conserve or a.diag):
+		sys.exit('error: --loss amplicon_rows needs --method mcmc, --conserve 1 and no '
+			'--truth or --diag')
 	if a.device == 'cpu':
 		os.environ['JAX_PLATFORMS'] = 'cpu'
 	# don't grab 75% of a shared GPU
@@ -120,17 +106,17 @@ def main():
 
 	folder = a.problem.rstrip('/')
 	g = pr.Graph.load(folder)
-	hic = None if a.spec else pr.HiC.load(folder, g)
+	hic = pr.HiC.load(folder, g)
 	log(f'problem {folder}: {len(g.nodes)} node ends, {len(g.vnodes)} variable nodes' +
-		('' if hic is None else f', {hic.nbin} data bins (scored), {hic.ntile} tiles, '
-			f'{len(hic.tc_uid)} tile copies'))
+		f', {hic.nbin} data bins (scored), {hic.ntile} tiles, '
+		f'{len(hic.tc_uid)} tile copies')
 	if a.loss != 'nll':
 		return run_amplicon(a, g, hic, folder, log)
 	cons = bool(a.conserve)
 	dg = bool(a.diag)
 	if cons and not np.isfinite(hic.alpha):
-		sys.exit(f'error: --conserve 1 but {folder} has no background fraction (conserve.csv): '
-			f're-export with fastKar::prep_data_for_py()')
+		sys.exit(f'error: --conserve 1 but {folder} has no background fraction '
+			f'(conserve.csv): re-export with fastKar::prep_data_for_py()')
 	nll_truth = None
 	if a.truth:
 		sn, circ = pr.read_gwalks(folder + '/truth_gwalks.json')
@@ -138,13 +124,6 @@ def main():
 			conserve=cons, diag=dg))
 		log(f'truth NLL {nll_truth:.6g} (reported values below are gaps to it)')
 	ref = nll_truth or 0.0
-	if a.spec:
-		s = importlib.util.spec_from_file_location('kinf_spec', a.spec)
-		m = importlib.util.module_from_spec(s)
-		s.loader.exec_module(m)
-		spec = m.make(g, hic)
-	else:
-		spec = dict(terms=[pr.nll_term(g, hic, conserve=cons, diag=dg)])
 
 	init = load_init(g, a.init) if a.init else None
 	if init:
@@ -154,7 +133,7 @@ def main():
 			sys.exit(f'error: --init {a.init}: {e}')
 	os.makedirs(a.out, exist_ok=True)
 	T = 0.0 if a.method == 'greedy' else 1.0
-	res = opt.optimize(g, spec['terms'], spec.get('energy'), T=T, chains=a.chains,
+	res = opt.optimize(g, pr.nll_term(g, hic, conserve=cons, diag=dg), T=T, chains=a.chains,
 		steps=a.steps, block=a.block,
 		seed=a.seed, init=init, init_random=a.init_random,
 		history_every=a.history, topk=a.topk, log=log)
@@ -186,7 +165,7 @@ def main():
 			' '.join(f"{t['E'] - best['E']:.3g}" for t in top))
 	r = res['summary']
 	summ = dict(problem=os.path.abspath(folder), device=str(devs[0].platform),
-		depth=None if hic is None else hic.depth,
+		depth=hic.depth,
 		alpha=hic.alpha if cons else None,
 		n_walks=len(wk),
 		n_circular=int(sum(circular)),
@@ -210,10 +189,6 @@ def run_amplicon(a, g, hic, folder, log):
 	"""Topology inference. --loss amplicon_rows: search on the NB score of every amplicon bin
 	against every kept bin off the amplicon (scores.amplicon_nb), theta fitted once on the quiet
 	bins: not near_breakend (bin_table.tsv) and off the amplicon's chromosomes.
-	--loss amplicon: DEPRECATED (remove once the amplicon-rows NB score is final):
-	the lognormal amplicon loss of the amplicon bin's contact vector (scores.amplicon_loss) over
-	the background bins with v, kcbp > 0; sigma = 1.4826 MAD of the observed log y_ab over the
-	scored bins.
 	Starts: the first --chains of 8 x --chains uniformly random wirings with a finite loss, or
 	the wirings of --init. Proposals: --focus-share on amplicon nodes and nodes joined to them
 	(scores.focus_weights). Search: independent chains at T = 1 for --steps steps.
@@ -236,43 +211,34 @@ def run_amplicon(a, g, hic, folder, log):
 	                    the state after step (k + 1) x --block (problem.perms_from_b(),
 	                    perms_to_walks() give its walks)
 	  best_gwalks.json  best state (read_kinf_gwalks())
-	  best_vec.tsv      per scored bin: chr, start, end, x = n_ab, v = v_b, obs = y_ab,
-	                    pred = predicted y_ab of the best state
-	  best_rows.tsv.gz  --loss amplicon_rows: per scored pixel of the best state: row, col
+	  best_vec.tsv      the amplicon bin a against every scored bin b: chr, start, end, x =
+	                    n_ab, v = v_b, obs = y_ab, pred = predicted y_ab of the best state
+	  best_rows.tsv.gz  per scored pixel of the best state: row, col
 	                    (bins.csv rows, from 0), x = n_ab, mean = NB mean
-	  summary.json      sigma, amplicon bin, best_E, recomputed terms, optimize
+	  summary.json      theta, amplicon bin, best_E, recomputed terms, optimize
 	                    summary"""
 	import numpy as np, pandas as pd, jax, jax.numpy as jnp
 	import problem as pr, optimize as op, scores as sc
 	C, seed = a.chains, a.seed
 	amp = np.loadtxt(folder + '/amplicon_nodes.txt', dtype=int, ndmin=1)
-	roles = sc.load_trans_roles(folder + '/roles.csv')
+	amplicon = sc.load_amplicon_bins(folder + '/roles.csv')
 	ab = int(open(folder + '/amplicon_bin.txt').read())
 	cov = sc.load_bin_coverage(folder + '/bin_coverage.csv')
-	keep = np.asarray(hic.bin_keep, bool)
-	use = roles['B'] if a.score_bins == 'background' else np.arange(hic.nbin) != ab
-	J = np.nonzero(use & keep & (cov['v'] > 0) & (cov['kcbp'] > 0))[0]
-	_, d0 = sc.amplicon_loss(g, hic, ab, cov, bins=J, sigma=1.0, info=True)
-	ly = np.log(np.asarray(d0['Y'])[np.asarray(d0['scored'])])
-	sigma = float(1.4826 * np.median(np.abs(ly - np.median(ly))))
-	loss, d = sc.amplicon_loss(g, hic, ab, cov, bins=J, sigma=sigma, info=True)
-	theta = None
-	if a.loss == 'amplicon_rows':
-		rows_nb = lambda th: sc.amplicon_nb(g, hic, roles, cov, th, info=True)
-		_, dr = rows_nb(1.0)
-		ch = pd.read_csv(folder + '/bins.csv', dtype={'seqnames': str}).seqnames.values
-		tab = pd.read_csv(folder + '/bin_table.tsv', sep='\t', dtype={'chr': str})
-		tab = tab[tab.bin.notna()].sort_values('bin')
-		assert np.array_equal(tab.bin.values, np.arange(hic.nbin))
-		near = (tab.near_breakend.astype(str).str.upper() == 'TRUE').values[dr['cols']]
-		quiet = ~near & ~np.isin(ch[dr['cols']], ch[dr['rows']])
-		theta = sc.quiet_theta(dr['X'][:, quiet], cov['v'][dr['rows']],
-			cov['v'][dr['cols']][quiet])
-		loss, dr = rows_nb(theta)
-		log(f'amplicon rows: {len(dr["rows"])} x {len(dr["cols"])} bins, theta {theta} '
-			f'({int(quiet.sum())} quiet bins)')
-	else:
-		log(f'amplicon loss: bins {len(J)}, scored {int(d["scored"].sum())}, sigma {sigma}')
+	vector = sc.contact_vector(g, hic, ab, cov)
+	# theta: fitted on the columns away from junctions and off the amplicon's chromosomes
+	score = lambda theta: sc.amplicon_nb(g, hic, amplicon, cov, theta, info=True)
+	_, scored = score(1.0)
+	chrom = pd.read_csv(folder + '/bins.csv', dtype={'seqnames': str}).seqnames.values
+	tab = pd.read_csv(folder + '/bin_table.tsv', sep='\t', dtype={'chr': str})
+	tab = tab[tab.bin.notna()].sort_values('bin')
+	assert np.array_equal(tab.bin.values, np.arange(hic.nbin))
+	near = (tab.near_breakend.astype(str).str.upper() == 'TRUE').values
+	quiet = ~near[scored['cols']] & ~np.isin(chrom[scored['cols']], chrom[scored['rows']])
+	theta = sc.quiet_theta(scored['X'][:, quiet], cov['v'][scored['rows']],
+		cov['v'][scored['cols']][quiet])
+	loss, scored = score(theta)
+	log(f'amplicon rows: {len(scored["rows"])} x {len(scored["cols"])} bins, theta {theta} '
+		f'({int(quiet.sum())} quiet bins)')
 	gene = np.loadtxt(folder + '/gene_nodes.txt', dtype=int, ndmin=1)
 	cen = pd.read_csv(folder + '/centromere_nodes.tsv', sep='\t', dtype={'chr': str})
 	terms = [loss, sc.circular_fraction(g, hic, ab),
@@ -323,24 +289,23 @@ def run_amplicon(a, g, hic, folder, log):
 	wk, cy = pr.perms_to_walks(g, pr.perms_from_b(g, best['b']))
 	pr.write_gwalks(a.out + '/best_gwalks.json', wk, cy)
 	kar = pr.kar(g, jnp.asarray(best['b']))
-	bins = pd.read_csv(folder + '/bins.csv', dtype={'seqnames': str}).iloc[d['bins']]
+	bins = pd.read_csv(folder + '/bins.csv', dtype={'seqnames': str}).iloc[vector['bins']]
 	pd.DataFrame(dict(chr=bins.seqnames.values, start=bins.start.values, end=bins.end.values,
-		x=d['X'], v=cov['v'][d['bins']], obs=d['Y'],
-		pred=np.asarray(d['pred'](kar)))).to_csv(a.out + '/best_vec.tsv', sep='\t',
+		x=vector['X'], v=cov['v'][vector['bins']], obs=vector['Y'],
+		pred=np.asarray(vector['pred'](kar)))).to_csv(a.out + '/best_vec.tsv', sep='\t',
 		index=False)
-	if theta is not None:
-		x = dr['X']
-		i, j = np.indices(x.shape).reshape(2, -1)
-		pd.DataFrame(dict(row=dr['rows'][i], col=dr['cols'][j], x=x.ravel().astype(int),
-			mean=np.asarray(dr['mean'](kar)).ravel())).to_csv(
-			a.out + '/best_rows.tsv.gz', sep='\t', index=False)
+	x = scored['X']
+	i, j = np.indices(x.shape).reshape(2, -1)
+	pd.DataFrame(dict(row=scored['rows'][i], col=scored['cols'][j], x=x.ravel().astype(int),
+		mean=np.asarray(scored['mean'](kar)).ravel())).to_csv(
+		a.out + '/best_rows.tsv.gz', sep='\t', index=False)
 	finite = lambda x: x if np.isfinite(x) else None
 	plain = (int, float, str, list, dict, type(None))
-	summ = dict(mode='mcmc', loss=a.loss, sigma=sigma, theta=theta, tile=ab,
-		n_scored=int(d['scored'].sum() if theta is None else dr['X'].size),
+	summ = dict(mode='mcmc', loss=a.loss, theta=theta, tile=ab,
+		n_scored=int(scored['X'].size),
 		best_E=float(best['E']),
 		recomputed=[finite(float(x)) for x in values(jnp.asarray(best['b']))],
-		steps=int(r['t_end']),
+		steps=r['summary']['steps'],
 		summary={k: (v if isinstance(v, plain) else str(v))
 			for k, v in r['summary'].items()})
 	json.dump(summ, open(a.out + '/summary.json', 'w'), indent=1)

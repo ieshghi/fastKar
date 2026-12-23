@@ -8,7 +8,6 @@ prep_data_for_py(
   gg,
   gm,
   depth,
-  purity = 1,
   pix.size = 1e+05,
   target_region = NULL,
   write.to.folder = NULL,
@@ -25,15 +24,13 @@ prep_data_for_py(
 
 \item{depth}{Hi-C depth (fastKar convention).}
 
-\item{purity}{only 1 is supported by the Python model.}
-
 \item{pix.size}{simulation tile size (bp); tiles are cut inside the data bins, which are what is
 scored.}
 
 \item{target_region}{GRanges of the Hi-C fit region; the data bins of gm overlapping it are
 scored (bins.csv). Default gg$footprint. Nodes outside it are still wired.}
 
-\item{write.to.folder}{folder path ending in '/'; NULL: return the tables only.}
+\item{write.to.folder}{folder to write to; NULL: return the tables only.}
 
 \item{truth}{optional gWalk on gg (simulations): also writes truth_gwalks.json and
 truth_expected.csv (the noiseless forward_simulate() map on the export's tiles, summed into the
@@ -52,13 +49,27 @@ named list of the exported tables (conserve.csv: alpha, and the genome outside t
 graph's nodes, cis_out and G_out)
 }
 \description{
-Splits every node of gg into a left and a right half, gives each copy of each half-node its
-own id, fixes the junction copies to half-node copies, tiles the data bins at pix.size and at
-node boundaries (the tiles forward_simulate() uses; each tile copy sits on the half-node copy
-containing its centre), and rebins the observed map onto the data bins with rebin_matrix()
-(count-conserving). Nodes outside the target are wired like the others but get no tiles: they
-enter the fit only through the walk distances between target tiles. The only free
-choice left is, at each node with CN > 1, which left-half copy continues into which right-half
-copy. Used by infer_karyotype(); the folder is read by inst/python/kinf/problem.py (Graph.load,
+A karyotype is a way of joining up the copies of the graph's nodes. The export fixes everything
+that is the same for all karyotypes, and leaves the search one kind of choice:
+\enumerate{
+\item every node is cut into a left and a right half, and every copy of each half gets its own id
+(.half_node_copies());
+\item every junction copy is attached to two of these ids (.junction_copies()). Copies of a node
+are interchangeable, so which ones it gets does not matter;
+\item what is left open is, inside every node with CN > 1, which left half continues into which
+right half. A move of the search swaps two of these connections.
+For example, a node with CN 2, reached on the left by junctions a and b and left on the right by
+c and d, has the halves L1 (a), L2 (b), R1 (c), R2 (d). Joining L1-R1 and L2-R2 gives the walks
+a-c and b-d; swapping gives a-d and b-c.
+}
+}
+\details{
+The expected map is simulated on tiles, which are the data bins cut at pix.size and at node
+boundaries (the tiles forward_simulate() uses). Every copy of a tile sits on one half-node copy
+(.tile_copies()). Its distance to the ends of that half never changes, so a swap only changes how
+far apart the halves are. Nodes outside the target are wired like the others but get no tiles:
+they matter only through the distances between target tiles.
+
+Used by infer_karyotype(); the folder is read by inst/python/kinf/problem.py (Graph.load,
 HiC.load).
 }
