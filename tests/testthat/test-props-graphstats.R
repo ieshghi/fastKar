@@ -53,19 +53,20 @@ test_that('edit_dist_cpp is symmetric and zero on identical inputs', {
 		'ccle_chromothripsis')) {
 		fx = load_fixture(nm)
 		gws = fx$gw
-		nid = fx$gg$nodes$dt$node.id
-		use = nid[seq(1, length(nid), by = 2)]
+		# the region: every other node
+		nodes = fx$gg$nodes$gr
+		region = opt('region_nodes')(fx$gg, nodes[seq(1, length(nodes), by = 2)])
 		for (k in seq_along(gws)[1:min(3, length(gws))]) {
 			expect_equal(opt('edit_dist_cpp')(gws[[k]], gws[[k]]), 0, info = nm)
-			expect_equal(opt('edit_dist_cpp')(gws[[k]], gws[[k]], use.nodes = use), 0,
+			expect_equal(opt('edit_dist_cpp')(gws[[k]], gws[[k]], region = region), 0,
 				info = nm)
 			if (k > 1) {
 				expect_equal(opt('edit_dist_cpp')(gws[[1]], gws[[k]]),
 					opt('edit_dist_cpp')(gws[[k]], gws[[1]]),
 					tolerance = 1e-12, info = nm)
 				expect_equal(opt('edit_dist_cpp')(gws[[1]], gws[[k]],
-					use.nodes = use),
-					opt('edit_dist_cpp')(gws[[k]], gws[[1]], use.nodes = use),
+					region = region),
+					opt('edit_dist_cpp')(gws[[k]], gws[[1]], region = region),
 					tolerance = 1e-12, info = nm)
 				expect_gte(opt('edit_dist_cpp')(gws[[1]], gws[[k]]), 0)
 			}

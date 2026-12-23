@@ -226,7 +226,8 @@ drivers (benchmark exports, search with a known truth, delta-NLL and walk-distan
 ## Where to go next
 
 * `R/sampling.R` — sampling karyotypes (`sample.gwalks`, `local.sampling`)
-* `R/identifiability.R` — walk-to-walk distances (`edit_dist_cpp`), local identifiability
+* `R/distance.R` — comparing karyotypes inside a region (`edit_dist_cpp`, `region_signature`)
+* `R/identifiability.R` — local identifiability (`run_graph_local_identifiability`)
 * `R/forward.R` — forward simulation (`forward_simulate`)
 * `R/comparisons.R` — likelihood and noise (`compmaps`, `make_noisymap`, `callloops`)
 * `R/inference.R`, `inst/python/kinf/` — karyotype inference by search (`install_kinf`, `infer_karyotype`,

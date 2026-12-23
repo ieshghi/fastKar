@@ -16,7 +16,7 @@ test_that('a karyotype that differs from the truth only in which piece is circul
 		circular = c(FALSE, TRUE))
 	set.seed(1)
 	candidates = sample_local_candidates(ctx, truth = truth)
-	signature = vapply(candidates$kars, .local_footprint_signature, '', ctx = ctx)
+	signature = vapply(candidates$kars, region_signature, '', region = ctx$region)
 	# the graph has 4 karyotypes: the truth and 3 others, one of them at edit distance 0
 	expect_length(candidates$kars, 4)
 	expect_false(any(duplicated(signature)))

@@ -940,11 +940,21 @@ build_events <- function(events, pairs.dt, cfg, manifest_name = "pairs.rds", for
 longread_probdist = function(gwlist, readL, minsize=0, background=1e-10, use.nodes=NULL, mc.cores=1,
 	obs_words=NULL){
 	if (is(gwlist, 'gWalk')){gwlist = list(gwlist)}
-	reads_list = mclapply(gwlist,
-		function(x){reads_fromwalk(x, readL, minsize=minsize, use.nodes=use.nodes)},
-		mc.cores=mc.cores)
+	reads_list = mclapply(gwlist, function(walks){
+		if (!is.null(use.nodes)) walks = .walks_through(walks, use.nodes)
+		reads_fromwalk(walks, readL, minsize=minsize, use.nodes=use.nodes)
+	}, mc.cores=mc.cores)
 	.probdist_from_reads(reads_list, background=background, mc.cores=mc.cores,
 		obs_words=obs_words)
+}
+
+## The walks that pass through any of use.nodes. The others (most of the genome, when a full graph
+## is studied around one event) only give the empty word, so skipping them saves time and changes
+## nothing. If none passes through, all are returned.
+.walks_through = function(walks, use.nodes){
+	hit = vapply(walks$snode.id, function(nodes) any(abs(nodes) %in% use.nodes), NA)
+	if (!any(hit)) return(walks)
+	list(graph = walks$graph, snode.id = walks$snode.id[hit], circular = walks$circular[hit])
 }
 
 ## longread_probdist() given the reads_fromwalk() tables: smoothed word frequencies over the
