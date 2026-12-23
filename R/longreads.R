@@ -520,7 +520,7 @@ jct.filter <- function(bp, anchors, snap = 250, gap = 50, min.support = 3L,
 	if (length(a) == 0L)                                   # no anchors -> plain collapse
 		return(jct.cluster(b, gap, min.support, ignore.strand))
 
-	## nearest anchor for each read breakpoint, then absorb those within `gap`
+	## nearest anchor for each read breakpoint, then absorb those within `snap`
 	nn  <- nearest(b, a, ignore.strand = ignore.strand)    # index into `a`, NA if none
 	d   <- rep(Inf, length(b))
 	hit <- !is.na(nn)
