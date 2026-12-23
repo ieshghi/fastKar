@@ -29,7 +29,7 @@ outputs exist unless force = TRUE.
 }
 \details{
 The settings that affect the results (cfg entries, else the function defaults) and the fastKar
-version are saved as \code{settings_<pr>_<eid>.rds} next to the outputs. Reusing outputs whose stored
+version are saved as \verb{settings_<pr>_<eid>.rds} next to the outputs. Reusing outputs whose stored
 settings differ from \code{cfg} gives a warning naming the entries; outputs without stored settings
 are reused with a message.
 }
