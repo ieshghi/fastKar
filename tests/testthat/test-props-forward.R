@@ -43,14 +43,14 @@ test_that('maps are linear in depth and in walk CN', {
 		a = vals(fs(gw, target_region = fx$ft, pix.size = pix, depth = 10, gm.out = FALSE))
 		b = vals(fs(gw, target_region = fx$ft, pix.size = pix, depth = 25, gm.out = FALSE))
 		expect_equal(b, 2.5 * a, tolerance = 1e-13, info = nm)
-		## walk CN (previous model, alpha = NULL: in the fixed background fraction model the
+		## walk CN (constant background: in the conserved model the
 		## walks' CN also moves the genome mean cis Fbar, hence the cis amplitude): without
 		## the interchromosomal term (which depends on node CN only) the map scales
 		cn0 = if (is.null(gw$dt$cn)) rep(1, length(gw)) else gw$dt$cn
 		m1 = vals(fs(as_walk_list(gw, cn = cn0), target_region = fx$ft, pix.size = pix,
-			if.interchr = FALSE, gm.out = FALSE, alpha = NULL))
+			if.interchr = FALSE, gm.out = FALSE, conserve = FALSE))
 		m3 = vals(fs(as_walk_list(gw, cn = 3 * cn0), target_region = fx$ft, pix.size = pix,
-			if.interchr = FALSE, gm.out = FALSE, alpha = NULL))
+			if.interchr = FALSE, gm.out = FALSE, conserve = FALSE))
 		expect_equal(m3, 3 * m1, tolerance = 1e-13, info = nm)
 		## doubling every walk equals CN 2
 		lst = as_walk_list(gw, cn = cn0)
@@ -58,9 +58,9 @@ test_that('maps are linear in depth and in walk CN', {
 			circular = c(lst$circular, lst$circular),
 			dt = data.table::data.table(cn = c(cn0, cn0)))
 		m2 = vals(fs(as_walk_list(gw, cn = 2 * cn0), target_region = fx$ft, pix.size = pix,
-			if.interchr = FALSE, gm.out = FALSE, alpha = NULL))
+			if.interchr = FALSE, gm.out = FALSE, conserve = FALSE))
 		expect_equal(vals(fs(dbl, target_region = fx$ft, pix.size = pix,
-			if.interchr = FALSE, gm.out = FALSE, alpha = NULL)), m2, tolerance = 1e-13,
+			if.interchr = FALSE, gm.out = FALSE, conserve = FALSE)), m2, tolerance = 1e-13,
 			info = nm)
 	}
 })
@@ -149,6 +149,21 @@ test_that('purity mixing is linear', {
 			seqlengths = GenomeInfoDb::seqlengths(fx$gw[[1]]$graph$gr))$dat
 		expect_equal(m0, dip[order(id)]$value, tolerance = 1e-12, info = nm)
 	}
+})
+
+test_that('the normal map does not depend on whether the tiling is allelic', {
+	tiles = data.table(seqnames = '1', start = seq(5e7 + 1, by = 1e5, length.out = 10),
+		node.id = 1:10)
+	tiles[, `:=`(end = start + 1e5 - 1, width = 1e5)]
+	# one tile per haplotype at the first 6 positions
+	allelic = rbind(tiles, copy(tiles[1:6])[, node.id := node.id + 10L])
+	setorder(allelic, start, node.id)
+	binned = function(tt, conserve) {
+		d = opt('simulate_diploid_map')(copy(tt), gm.out = FALSE, conserve = conserve)$dat
+		d[, .(value = sum(value)), by = .(a = tt$start[i], b = tt$start[j])][order(a, b)]
+	}
+	for (conserve in c(TRUE, FALSE))
+		expect_equal(binned(allelic, conserve), binned(tiles, conserve), tolerance = 1e-12)
 })
 
 test_that('results do not depend on mc.cores', {

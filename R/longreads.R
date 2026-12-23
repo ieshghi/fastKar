@@ -1090,3 +1090,103 @@ longread_kl = function(walk_x, walk_y, graph=NULL, readL=1e4, depth = 1, backgro
 	liktest_separable_lr(walk_x, walk_y, readL=readL, depth=depth, background=background,
 		mc.cores=mc.cores, use.nodes=use.nodes, return.kl=T)
 }
+
+## Long-read words of a walk set: one row per distinct word (node ids of the reads' overlapped
+## nodes joined by '|', both orientations, nodes narrower than minsize or outside use.nodes
+## dropped) with nums = number of read start positions giving it, summed over walks.
+## Identical (words, nums and row order) to the reference foverlaps implementation; the sweep is
+## in reads_fromwalk_cpp (src/graphstats_reads.cpp).
+reads_fromwalk = function(walk, readL, minsize=0, use.nodes=NULL){
+	gr = walk$graph$gr[, c('node.id')]
+	tinynodes = gr[width(gr) < minsize]$node.id
+	if (!is.null(use.nodes)){
+		tinynodes = c(tinynodes, gr$node.id[!(gr$node.id %in% use.nodes)])
+	}
+	sn = walk$snode.id
+	lens = lengths(sn)
+	circ = as.logical(walk$circular)
+	if (!(is.numeric(readL) && length(readL) == 1 && is.finite(readL) && readL >= 1 &&
+		readL == round(readL)) ||
+		!length(sn) || any(lens == 0) || length(circ) != length(sn) || anyNA(circ)){
+		return(.reads_fromwalk_ref(walk, readL, minsize=minsize, use.nodes=use.nodes))
+	}
+	x = unlist(sn, use.names = FALSE)
+	ax = abs(x)
+	## tokens per walk, so each walk's ids print as as.character() prints that walk's vector
+	fwd = unlist(lapply(sn, function(v) as.character(v)), use.names = FALSE)
+	rtok = unlist(lapply(sn, function(v) as.character(-v)), use.names = FALSE)
+	res = reads_fromwalk_cpp(width(gr)[ax], as.integer(lens), circ, as.numeric(readL), fwd,
+		rtok, !(ax %in% tinynodes))
+	data.table(words = res$words, nums = res$nums)
+}
+
+## Reference (fastKar 0a5497e) implementation, kept verbatim as the fallback of reads_fromwalk()
+## for read lengths that are not integer-valued (where foverlaps' end adjustment on doubles could
+## matter) and for degenerate walks.
+.reads_fromwalk_ref = function(walk, readL, minsize=0, use.nodes=NULL){
+	gr = walk$graph$gr[, c('node.id')]
+	tinynodes = gr[width(gr) < minsize]$node.id
+	if (!is.null(use.nodes)){
+		tinynodes = c(tinynodes, gr$node.id[!(gr$node.id %in% use.nodes)])
+	}
+	reads = do.call('rbind', lapply(1:length(walk$snode.id), function(i){
+		snodes = walk$snode.id[[i]]
+		widths = width(gr[abs(snodes)])
+		grdt = data.table(snode.id=snodes)
+		grdt[, end:=cumsum(widths)]
+		grdt[, start:=end-widths+1]
+		total_length = max(grdt$end)
+		if (walk$circular[i]) {
+			effective_readL = min(readL, total_length)
+			domain_lo = 1
+			domain_hi = total_length
+			grdt[, wrap := 0]
+			add.gr = copy(grdt)[,
+				`:=`(start = start + total_length, end   = end   + total_length,
+					wrap  = 1)]
+			max_read_end = total_length + effective_readL - 1
+			add.gr = add.gr[start <= max_read_end]
+			add.gr[end > max_read_end, end := max_read_end]
+			grdt <- rbindlist(list(grdt, add.gr), use.names = TRUE)
+		} else {
+			effective_readL = readL
+			domain_lo = min(grdt$start) - effective_readL + 1
+			domain_hi = max(grdt$end)
+			grdt[, wrap := 0]
+		}
+		setorder(grdt, start, end)
+		grdt[, node_order := .I]
+		cuts = sort(unique(c(domain_lo, domain_hi + 1, grdt$start -effective_readL + 1,
+			grdt$end + 1)))
+		cuts = cuts[cuts >= domain_lo & cuts <= domain_hi + 1]
+		# Each row represents an interval of starts with an identical overlap word.
+		bins = data.table(read_start = head(cuts, -1), next_start = tail(cuts, -1))
+		bins = bins[read_start < next_start]
+		bins[,
+			`:=`(bin_id = .I, start_max = next_start - 1,
+				multiplicity = next_start - read_start,
+				read_end = read_start + effective_readL - 1)]
+		# Find all nodes overlapped by the representative read from each bin.
+		nodes = grdt[, .(start, end, snode.id, node_order)]
+		setkey(nodes, start, end)
+		hits = foverlaps(x = bins, y = nodes, by.x = c("read_start", "read_end"),
+			by.y = c("start", "end"), type = "any", nomatch = 0L)
+		setorder(hits, bin_id, node_order)
+		reads_by_bin = hits[, .(read = list(snode.id), multiplicity = first(multiplicity)),
+			by = bin_id]
+		rev_reads_by_bin = reads_by_bin[,
+			.(bin_id, read=lapply(reads_by_bin$read, function(x){-rev(x)}),
+				multiplicity)]
+		all_reads = rbind(reads_by_bin, rev_reads_by_bin)[, row:=.I]
+		readnames = unlist(lapply(all_reads$read, function(x){
+			x = x[!(abs(x) %in% tinynodes)]
+			paste0(as.character(x), collapse='|')
+		}))
+		all_reads$words = readnames
+		out = all_reads[, .(nums = sum(multiplicity)), by = words]
+		setorder(out, -nums, words)
+		out
+	}))
+	reads[, nums:=sum(nums), by=words]
+	return(unique(reads))
+}

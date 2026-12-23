@@ -68,8 +68,8 @@ def parse():
 	ap.add_argument('--diag', type=int, default=0, choices=[0, 1],
 		help='1: also score the diagonal (self-)pixels [0]')
 	ap.add_argument('--conserve', type=int, default=1, choices=[0, 1],
-		help='1: conserved trans term (as fastKar forward_simulate(conserve = TRUE); '
-		'needs conserve.csv in the problem folder, written by prep_data_for_py()) [1]')
+		help='1: contact-conserving background with the alpha of conserve.csv; 0: constant '
+		'background rate x CN x CN (as fastKar forward_simulate(conserve =)) [1]')
 	ap.add_argument('--loss', default='nll', choices=['nll', 'amplicon', 'amplicon_rows'],
 		help='nll: Hi-C NLL of the whole map (default); amplicon_rows: NB score of every amplicon '
 		'bin x every bin off the amplicon (needs the files of R infer_topology()); amplicon: '
@@ -128,12 +128,9 @@ def main():
 		return run_amplicon(a, g, hic, folder, log)
 	cons = bool(a.conserve)
 	dg = bool(a.diag)
-	if hic is not None and hic.model == 'alpha' and not cons:
-		sys.exit(f'error: {folder} is a fixed background fraction export (model alpha), '
-			f'which needs --conserve 1')
-	if cons and hic.model == 'ratio' and not np.isfinite(hic.Q_out):
-		sys.exit(f'error: --conserve 1 but {folder} has no conserve.csv: re-export with '
-			f'fastKar::prep_data_for_py()')
+	if cons and not np.isfinite(hic.alpha):
+		sys.exit(f'error: --conserve 1 but {folder} has no background fraction (conserve.csv): '
+			f're-export with fastKar::prep_data_for_py()')
 	nll_truth = None
 	if a.truth:
 		sn, circ = pr.read_gwalks(folder + '/truth_gwalks.json')
@@ -190,9 +187,7 @@ def main():
 	r = res['summary']
 	summ = dict(problem=os.path.abspath(folder), device=str(devs[0].platform),
 		depth=None if hic is None else hic.depth,
-		trans_ratio=None if hic is None else hic.trans_ratio,
-		model=None if hic is None else hic.model,
-		alpha=None if hic is None or hic.model != 'alpha' else hic.alpha,
+		alpha=hic.alpha if cons else None,
 		n_walks=len(wk),
 		n_circular=int(sum(circular)),
 		conserve=bool(a.conserve), diag=dg, method=a.method, seed=a.seed,

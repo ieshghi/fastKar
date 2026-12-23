@@ -100,54 +100,156 @@ identifiability_context <- function(graph,
 	sum(nd$width * nd$cn, na.rm = TRUE)
 }
 
-## mclapply() turns a worker that dies (e.g. OOM-killed) into a NULL element
-## and a worker error into a try-error, with only a warning; unlist() then
-## silently drops or stringifies them. Fail loudly instead.
-.mclapply_strict <- function(X, FUN, mc.cores = 1) {
-	out = mclapply(X, FUN, mc.cores = mc.cores)
-	bad = vapply(out, function(x) is.null(x) || inherits(x, 'try-error'), logical(1))
-	if (length(out) != length(X) || any(bad)) {
-		errs = out[vapply(out, inherits, logical(1), 'try-error')]
-		stop(sum(bad), ' of ', length(X), ' parallel tasks failed',
-			if (length(errs)) paste0(': ',
-				conditionMessage(attr(errs[[1]], 'condition')))
-			else ' (worker killed, likely out of memory)')
+## -----------------------------------------------------------------------------
+## Comparing two karyotypes inside the region
+##
+## The region (target_region of the context) is the event footprint plus a buffer on each side of
+## every interval: footprint_buffer_fraction of the footprint's total size, at least
+## footprint_buffer_min. It is what the simulated assays observe, so how pieces are connected
+## outside it must not count as a difference. Two questions are asked about a pair of karyotypes:
+##   - are they the same inside the region? .local_footprint_signature() (equal hashes);
+##   - if not, how far apart are they?      edit_dist_cpp() (bp).
+## Both first turn a karyotype into pieces:
+##   1. canonicalize every walk (sort_snodes()): fixed orientation, and circles rotated to a fixed
+##      start (Booth's algorithm), so one walk is always written the same way;
+##   2. cut the walks wherever they leave the region (split_walk_fragments(); edit_mode =
+##      'fragment', the default).
+## The edit distance is the bp to delete and insert to turn the pieces of one karyotype into those
+## of the other:
+##   3. align every piece of one with every piece of the other, in both orientations
+##      (compute_cost_matrix_cpp()); a node costs its bp inside the region;
+##   4. pair the pieces up so that the total is lowest (.edit_pair()).
+##
+## Do not use distance 0 to decide that two karyotypes are the same: the distance ignores which
+## pieces are circular, the signature does not.
+##
+## KNOWN LIMITATION: distances involving circles can be too large, never too small. A circle is
+## aligned from its canonical start, which depends only on its own nodes. Identical circles start at
+## the same node (distance 0), but similar ones may not: with node ids A = 1, B = 2, C = 3, circle
+## A-C-B is read as C-A-B and circle A-B as B-A, so losing C (10 kb) costs C plus twice the
+## smaller of A and B. The exact distance is the minimum over all rotations of one circle; it is not
+## computed because it multiplies the cost by the number of nodes. This concerns only circles that
+## lie wholly inside the region (others are cut into linear pieces).
+## -----------------------------------------------------------------------------
+
+## Canonical form of each walk (step 1 above)
+sort_snodes = function(nodelist, circ=NULL) {
+	# Fast C++ canonicalization using the same Booth-rotation implementation
+	# and lexicographic ordering as hash_karyotype_cpp().
+	if (is.null(circ)) {
+		return(sort_snodes_cpp(nodelist, rep(FALSE, length(nodelist))))
 	}
-	out
+	return(sort_snodes_cpp(nodelist, circ))
 }
 
-## Progress line for batch logs: time, step and the parent's resident memory.
-.identifiability_log <- function(label, ...) {
-	rss = tryCatch(as.numeric(gsub('[^0-9]', '',
-		grep('^VmRSS', readLines('/proc/self/status'), value = TRUE))) / 2^20,
-		error = function(e) NA_real_)
-	message(format(Sys.time(), '%H:%M:%S'), ' [', label, '] ', paste0(...),
-		sprintf(' (RSS %.1f GB)', rss))
-}
-
-## Long-read word table restricted to reads touching the event (non-empty
-## words). Walks that contain no event node only produce the empty word, so they
-## are skipped before reads_fromwalk(); in full-graph mode that is most of the
-## genome.
-.identifiability_event_reads <- function(gw, readL, use.nodes = NULL) {
-	walks = list(graph = gw$graph, snode.id = gw$snode.id, circular = gw$circular)
-	if (!is.null(use.nodes)) {
-		hit = vapply(walks$snode.id, function(w) any(abs(w) %in% use.nodes), logical(1))
-		if (!any(hit)) {
-			return(data.table(words = character(), nums = numeric()))
+## Cut canonical walks into the fragments that lie inside the region (step 2 above).
+## penalty, left.in and right.in are indexed by node id: penalty is 0 for a node entirely outside
+## the region; left.in / right.in say whether the node's left / right end is inside it. Two nodes
+## that follow each other in a walk stay in one fragment only if the walk leaves the first and
+## enters the second through ends inside the region. So a walk that runs out of the far end of a
+## partly covered node is cut there, even if its next node is back inside. A circle that is cut
+## somewhere becomes linear fragments, and the piece spanning its arbitrary start is rejoined.
+## A circle that is never cut comes out as one fragment, no longer marked as circular.
+split_walk_fragments = function(nodelist, circ, penalty, left.in, right.in){
+	exit.in = function(s) ifelse(s > 0, right.in[abs(s)], left.in[abs(s)])
+	entry.in = function(s) ifelse(s > 0, left.in[abs(s)], right.in[abs(s)])
+	res = vector('list', length(nodelist))
+	for (k in seq_along(nodelist)){
+		v = nodelist[[k]]
+		idx = which(penalty[abs(v)] != 0)
+		if (!length(idx)) next
+		kv = v[idx]
+		nk = length(kv)
+		joined = if (nk > 1) diff(idx) == 1 & exit.in(kv[-nk]) &
+			entry.in(kv[-1]) else logical(0)
+		pieces = unname(split(kv, cumsum(c(TRUE, !joined))))
+		np = length(pieces)
+		if (isTRUE(circ[k]) && np > 1 && idx[1] == 1 && idx[nk] == length(v) &&
+			exit.in(kv[nk]) && entry.in(kv[1])){
+			pieces[[1]] = c(pieces[[np]], pieces[[1]])
+			pieces = pieces[-np]
 		}
-		walks$snode.id = walks$snode.id[hit]
-		walks$circular = walks$circular[hit]
+		res[[k]] = pieces
 	}
-	reads_fromwalk(walks, readL, use.nodes = use.nodes)[words != '']
+	out = unlist(res, recursive = FALSE, use.names = FALSE)
+	if (is.null(out)) list() else out
 }
 
-## -----------------------------------------------------------------------------
-## Local identifiability: P(MLE = truth) for one truth karyotype among up to
-## n_neighbors other sampled karyotypes, estimated from n_obs noisy
-## observations of the truth per assay. Candidate expectations (Hi-C maps,
-## long-read word tables) are computed once and reused for every observation.
-## -----------------------------------------------------------------------------
+## Edit distance (bp) between two karyotypes (anything with $snode.id and $circular).
+## use.nodes: node ids that count; all others get weight 0.
+## node.widths: weight (bp) of each node, named by node.id, instead of its full width; nodes not
+## named get 0. identifiability_context() gives the bp inside the region (edit_widths).
+## split.ends: list(left = , right = ), logicals named by node.id: is that end of the node inside
+## the region (split_ends of the context)? If given, walks are cut into fragments; if NULL, whole
+## walks are compared. With all three NULL, whole walks at full node widths.
+## return_all: list(pairing, cost of each pair) instead of the total.
+edit_dist_cpp = function(gwx, gwy, graph=NULL, return_all = F, use.nodes=NULL, node.widths=NULL,
+	split.ends=NULL){
+	if (is.null(graph)){
+		graph = gwx$graph
+		if (is.null(graph)){
+			stop('Must provide a graph object or have a graph as an element of gwx')
+		}
+	}
+	penalty = .edit_penalty(graph, use.nodes=use.nodes, node.widths=node.widths)
+	sx = sort_snodes(gwx$snode.id, gwx$circular)
+	sy = sort_snodes(gwy$snode.id, gwy$circular)
+	.edit_pair(.edit_pieces(sx, penalty, split.ends), .edit_pieces(sy, penalty, split.ends),
+		penalty, return_all)
+}
+
+## Weight of each node, as minus its cost in bp, indexed by node id
+.edit_penalty = function(graph, use.nodes=NULL, node.widths=NULL){
+	nodedt = graph$nodes$dt[, .(width, node.id)]
+	if (!is.null(node.widths)){
+		w = node.widths[as.character(nodedt$node.id)]
+		w[is.na(w)] = 0
+		nodedt$width = as.numeric(w)
+	}
+	if (!is.null(use.nodes)){
+		nodedt[!(node.id %in% use.nodes)]$width=0
+	}
+	widthvec = setNames(nodedt$width, nodedt$node.id)
+	ids = as.integer(names(widthvec))
+	max_id = max(abs(ids))
+	penalty = numeric(max_id)
+	penalty[abs(ids)] = -widthvec
+	penalty
+}
+
+## Canonical walks (sort_snodes() output) -> the pieces that are aligned
+.edit_pieces = function(sx, penalty, split.ends=NULL){
+	if (!is.null(split.ends)){
+		max_id = length(penalty)
+		left.in = right.in = logical(max_id)
+		left.in[as.integer(names(split.ends$left))] = split.ends$left
+		right.in[as.integer(names(split.ends$right))] = split.ends$right
+		split_walk_fragments(sx$nodelist, sx$circ, penalty, left.in, right.in)
+	}else{
+		## Nodes with zero edit penalty cannot affect alignment scores.  In
+		## footprint-local comparisons on full graphs, most nodes are often outside
+		## use.nodes and have zero penalty, so strip them before the pairwise DP cost
+		## matrix calculation.
+		lapply(sx$nodelist, function(x){x[penalty[abs(x)]!=0]})
+	}
+}
+
+## Pair the pieces of two karyotypes so that the total cost is lowest. The shorter list is padded
+## with empty pieces, so a piece left without a partner costs its full length.
+.edit_pair = function(sn_x, sn_y, penalty, return_all=F){
+	n = length(sn_x)
+	m = length(sn_y)
+	if (n<m){
+		sn_x = c(sn_x, rep(list(integer(0)), m-n))
+	}else if (m<n){
+		sn_y = c(sn_y, rep(list(integer(0)), n-m))
+	}
+	n = max(n, m)
+	costmat = compute_cost_matrix_cpp(sn_x, sn_y, penalty)
+	assignment = clue::solve_LSAP(pmax(costmat, 0), maximum=F)
+	optscores = costmat[cbind(seq_along(assignment), assignment)]
+	if (return_all){return(list(assignment, optscores))}else{return(sum(optscores))}
+}
 
 ## Footprint signature of a walk set (anything with $snode.id and $circular):
 ## the in-footprint pieces edit_dist_cpp() compares (fragments for
@@ -208,6 +310,55 @@ identifiability_context <- function(graph,
 	out[abs(nd$node.id)] = match(loc, unique(loc))
 	out
 }
+
+## mclapply() turns a worker that dies (e.g. OOM-killed) into a NULL element
+## and a worker error into a try-error, with only a warning; unlist() then
+## silently drops or stringifies them. Fail loudly instead.
+.mclapply_strict <- function(X, FUN, mc.cores = 1) {
+	out = mclapply(X, FUN, mc.cores = mc.cores)
+	bad = vapply(out, function(x) is.null(x) || inherits(x, 'try-error'), logical(1))
+	if (length(out) != length(X) || any(bad)) {
+		errs = out[vapply(out, inherits, logical(1), 'try-error')]
+		stop(sum(bad), ' of ', length(X), ' parallel tasks failed',
+			if (length(errs)) paste0(': ',
+				conditionMessage(attr(errs[[1]], 'condition')))
+			else ' (worker killed, likely out of memory)')
+	}
+	out
+}
+
+## Progress line for batch logs: time, step and the parent's resident memory.
+.identifiability_log <- function(label, ...) {
+	rss = tryCatch(as.numeric(gsub('[^0-9]', '',
+		grep('^VmRSS', readLines('/proc/self/status'), value = TRUE))) / 2^20,
+		error = function(e) NA_real_)
+	message(format(Sys.time(), '%H:%M:%S'), ' [', label, '] ', paste0(...),
+		sprintf(' (RSS %.1f GB)', rss))
+}
+
+## Long-read word table restricted to reads touching the event (non-empty
+## words). Walks that contain no event node only produce the empty word, so they
+## are skipped before reads_fromwalk(); in full-graph mode that is most of the
+## genome.
+.identifiability_event_reads <- function(gw, readL, use.nodes = NULL) {
+	walks = list(graph = gw$graph, snode.id = gw$snode.id, circular = gw$circular)
+	if (!is.null(use.nodes)) {
+		hit = vapply(walks$snode.id, function(w) any(abs(w) %in% use.nodes), logical(1))
+		if (!any(hit)) {
+			return(data.table(words = character(), nums = numeric()))
+		}
+		walks$snode.id = walks$snode.id[hit]
+		walks$circular = walks$circular[hit]
+	}
+	reads_fromwalk(walks, readL, use.nodes = use.nodes)[words != '']
+}
+
+## -----------------------------------------------------------------------------
+## Local identifiability: P(MLE = truth) for one truth karyotype among up to
+## n_neighbors other sampled karyotypes, estimated from n_obs noisy
+## observations of the truth per assay. Candidate expectations (Hi-C maps,
+## long-read word tables) are computed once and reused for every observation.
+## -----------------------------------------------------------------------------
 
 ## Fixed truth across phasing versions (Nov 7 2026): the truth is drawn once on the
 ## phased graph and mapped onto the partially phased / unphased graph.
@@ -273,11 +424,15 @@ identifiability_context <- function(graph,
 ## A random truth plus up to n_neighbors karyotypes near it. The truth is a
 ## uniformly random wiring (as in sample.gwalks()); n_walkers independent
 ## local.sampling() chains each make n_swaps swaps from it, only at nodes inside
-## the footprint (use.nodes). Every karyotype visited is a candidate; those with
-## edit distance 0 to the truth are dropped, as are all but one of each set
-## identical inside the footprint (same .local_footprint_signature()), and the
-## n_neighbors nearest to the truth (edit distance) are kept. Events with few swappable nodes give
-## fewer candidates: then every distinct local karyotype is compared.
+## the footprint (use.nodes). Every karyotype visited is a candidate; those
+## identical to the truth inside the footprint (same .local_footprint_signature())
+## are dropped, as are all but one of each set identical to each other. Identity is
+## decided by the signature, not by edit distance 0: the edit distance ignores which
+## pieces are circular, so linear A-X-B + circle A-Y-B is at distance 0 from
+## linear A-Y-B + circle A-X-B although they are different karyotypes. The
+## n_neighbors nearest to the truth (edit distance) are kept; a candidate with a circle inside the
+## footprint can look farther than it is and be left out (see edit_dist_cpp()). Events with few
+## swappable nodes give fewer candidates: then every distinct local karyotype is compared.
 ## kars[[1]] is the truth; swaps is the fewest swaps at which each was reached;
 ## hap is each karyotype's haploid signature (h1/h2 labels dropped), used to
 ## collapse label-only differences after scoring (.local_pick_summary()).
@@ -322,7 +477,8 @@ sample_local_candidates <- function(ctx, n_neighbors = 99, n_walkers = 200, n_sw
 	}, mc.cores = mc.cores)
 	edit = vapply(stats, `[[`, numeric(1), 'edit')
 	sig = vapply(stats, `[[`, character(1), 'sig')
-	keep = which(edit > 0 & !duplicated(sig))
+	truth_sig = .local_footprint_signature(truth_raw, ctx)
+	keep = which(sig != truth_sig & !duplicated(sig))
 	## the n_neighbors nearest by edit distance (ties broken at random), not a random subset: a
 	## random subset of a large pool rarely includes the hardest (nearest) alternatives, so P
 	## would depend on the pool size

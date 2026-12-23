@@ -2,10 +2,19 @@
 % Please edit documentation in R/forward.R
 \name{forward_kernel_args}
 \alias{forward_kernel_args}
-\title{Model constants for the C++ walk kernel, read from the package data at call time}
+\title{Constants of the distance kernel for the C++ functions, read from the package data at call time}
 \usage{
 forward_kernel_args(model)
 }
+\arguments{
+\item{model}{0 = Hi-C, else the read length of the long-read model}
+}
+\value{
+list: z = knots and coefficients of the spline of log(rho) against log(distance); lmin =
+its first knot (log 10 kb) and slope = its slope there (power law below); maxval = 1e8 bp and
+maxval_density = rho there (1 / distance above); model; lr_denom = scale of the long-read
+model; diagf = log contacts of a tile with itself against log(width^2), a straight line
+}
 \description{
-Model constants for the C++ walk kernel, read from the package data at call time
+Constants of the distance kernel for the C++ functions, read from the package data at call time
 }

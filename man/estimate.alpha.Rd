@@ -2,7 +2,7 @@
 % Please edit documentation in R/conserve.R
 \name{estimate.alpha}
 \alias{estimate.alpha}
-\title{Background fraction and depth of a library under the fixed background fraction model}
+\title{Background fraction and depth of a library under the conserved model}
 \usage{
 estimate.alpha(
   hic,
@@ -40,5 +40,5 @@ K, G, v, converged, reason, S, T, modal_cn, quiet_mb, per.seed = data.table of e
 A failed fit gives alpha_gm12878 with a warning; K and depth then use it.
 }
 \description{
-Background fraction and depth of a library under the fixed background fraction model
+Background fraction and depth of a library under the conserved model
 }

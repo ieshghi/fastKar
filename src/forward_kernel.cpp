@@ -403,7 +403,7 @@ NumericVector forward_pixel_cpp(NumericVector wa, NumericVector wb, NumericVecto
 
 //' Cumulative integrals of the Hi-C point density rho (power law below the first knot, spline, 1/d
 //' tail above maxval): F(s) = int_{s0}^{s} rho and G(s) = int_{s0}^{s} F, s0 = exp(lmin); the
-//' kernel's pixel integral is built from G. Used by conserve_model() (R/conserve.R).
+//' kernel's pixel integral is built from G. Used by .cis_integrals() (R/conserve.R).
 // [[Rcpp::export]]
 List forward_FG_cpp(NumericVector s, List z, double lmin, double slope, double maxval,
 	double maxval_density) {
@@ -457,6 +457,8 @@ NumericVector forward_walks_cpp(IntegerVector walk_ptr, IntegerVector orig, Nume
 		int r0 = walk_ptr[w], r1 = walk_ptr[w + 1];
 		int nr = r1 - r0;
 		mid.assign(nr, NA_REAL);
+		// LOCAL coordinates: mid[r] = midpoint of row r along the walk, in bp from its
+		// start; totl = length of the walk.
 		// cumsum(width) as R does it: integer overflow or NA ends the sum (rest NA)
 		double s = 0, totl = NA_REAL;
 		bool dead = false;
@@ -494,12 +496,17 @@ NumericVector forward_walks_cpp(IntegerVector walk_ptr, IntegerVector orig, Nume
 				int q = orig[r0 + b];
 				if (q < 1 || q > n_ref) stop("orig.id out of range");
 				double wp = wa * width[r0 + b];
+				// distance along the walk (LOCAL); shorter way on a circle
 				double dist = std::fabs(mid[b] - ma);
 				if (circ) {
 					double d2 = totl - dist;
 					if (std::isnan(d2)) dist = d2;
 					else if (d2 < dist) dist = d2;
 				}
+				// LOCAL -> REFERENCE: rows a and b lie on the reference tiles p and
+				// q (orig), so their contacts go to pixel (p, q), upper triangle.
+				// Two visits to one tile (a != b, p == q) go to its diagonal pixel,
+				// twice: (a, b) and (b, a)
 				int64_t id;
 				double mult;
 				if (a == b || p == q) {

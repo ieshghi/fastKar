@@ -4,12 +4,12 @@
 \alias{forward_FG_cpp}
 \title{Cumulative integrals of the Hi-C point density rho (power law below the first knot, spline, 1/d
 tail above maxval): F(s) = int_{s0}^{s} rho and G(s) = int_{s0}^{s} F, s0 = exp(lmin); the
-kernel's pixel integral is built from G. Used by conserve_model() (R/conserve.R).}
+kernel's pixel integral is built from G. Used by .cis_integrals() (R/conserve.R).}
 \usage{
 forward_FG_cpp(s, z, lmin, slope, maxval, maxval_density)
 }
 \description{
 Cumulative integrals of the Hi-C point density rho (power law below the first knot, spline, 1/d
 tail above maxval): F(s) = int_{s0}^{s} rho and G(s) = int_{s0}^{s} F, s0 = exp(lmin); the
-kernel's pixel integral is built from G. Used by conserve_model() (R/conserve.R).
+kernel's pixel integral is built from G. Used by .cis_integrals() (R/conserve.R).
 }

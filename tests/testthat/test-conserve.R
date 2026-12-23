@@ -1,4 +1,5 @@
-## Contact-conserving trans term (R/conserve.R): every copy-bp has the same total contacts.
+## Backgrounds of the Hi-C model (R/conserve.R): conserved (every copy-bp has the same total
+## contacts) and constant.
 
 ## per-tile row sums of an upper-triangle pixel table on n tiles (each off-diagonal pixel counts for
 ## both tiles)
@@ -13,42 +14,6 @@ row_totals = function(d, n) {
 	tabulate_w(d$i, d$value) + tabulate_w(d$j[off], d$value[off])
 }
 
-test_that(paste0('conserve: total contacts per copy-bp are the same in every simulated ',
-	'bin (linear copies and a circle)'), {
-	## chr1 of 10 Mb as nodes A-B-C; two linear copies A-B-C and a 2 Mb circle on B at CN 5
-	## (node CN = copies used)
-	nodes = GenomicRanges::GRanges('1',
-		IRanges::IRanges(c(1, 4e6 + 1, 6e6 + 1), c(4e6, 6e6, 1e7)),
-		seqlengths = c('1' = 1e7))
-	edges = data.table(n1 = c(1, 2, 2), n1.side = 'right', n2 = c(2, 3, 2), n2.side = 'left')
-	gg = gGnome::gG(nodes = nodes, edges = edges)
-	gg$nodes$mark(cn = c(2, 7, 2))
-	gw = gGnome::gW(graph = gg, snode.id = list(c(1, 2, 3), 2), circular = c(FALSE, TRUE))
-	gw$set(cn = c(2, 5))
-
-	pp = prep_for_sim(gw, gg$footprint, 5e5)
-	tt = pp$tiled.target
-	n = nrow(tt)
-	sim = function(interchr) simulate_walks(gw, tt, pp$widthdt, if.interchr = interchr,
-		gm.out = FALSE, conserve = TRUE, alpha = NULL)$dat
-	# cis + trans to the copies inside the map
-	in.map = row_totals(sim(TRUE), n)
-	## trans to the rest of the genome (2 reference copies of chr2-22 + X), not in the map: D
-	## w_i B_i (S - sum_j w_j B_j)
-	tw = trans_weights(gw, tt, pp$widthdt)
-	expect_equal(tw$outside_bp, sum(conserve_chrlen_hg38[-1]))
-	outside = conserve_model()$D * tt$width * tw$B * (tw$S - sum(tt$width * tw$B))
-	per.bp = (in.map + outside) / (tt$cn * tt$width)
-	## the same in every bin; contacts below 10 kb are outside the conserved budget, so the bins
-	## at the walk ends (which miss part of them) sit ~4e-4 low; every other bin, circle
-	## included, is exact (the kernel and conserve_model() share F and G)
-	rel = per.bp / stats::median(per.bp) - 1
-	ends = c(1, n)
-	expect_lt(max(abs(rel[ends])), 1e-3)
-	expect_lt(max(abs(rel[-ends])), 1e-10)
-})
-
-## fixed background fraction model (alpha)
 alpha_toy = function() {
 	nodes = GenomicRanges::GRanges(c('1', '1', '1', '2', '2'),
 		IRanges::IRanges(c(1, 2e6 + 1, 3e6 + 1, 1, 1e6 + 1), c(2e6, 3e6, 5e6, 1e6, 3e6)),
@@ -85,18 +50,21 @@ test_that(paste0('alpha: 10 kb row sums are K CN w / G (circle and translocation
 	expect_error(.alpha_weights(2, 1, 100, 100, 0.1), class = 'negative_trans')
 })
 
-test_that(paste0('alpha: without the adjacent-tile term the model equals the ',
-	'trans.ratio model at matched parameters'), {
+test_that('conserve = FALSE: rate x CN x CN on top of cis, whatever alpha', {
 	gw = alpha_toy()
 	pp = prep_for_sim(gw, gw$graph$footprint, 1e5)
-	x = .walk_cis(gw, pp$tiled.target, pp$widthdt)
-	kap = conserve_model(0.5)$K
-	al = 1 - x$cis / x$G / kap
-	aw = .alpha_weights(x$phi, x$cnw, x$cis, x$G, al, E = 0)
-	a = simulate_walks(gw, pp$tiled.target, pp$widthdt, gm.out = FALSE, depth = 1.5,
-		trans.ratio = 0.5)$dat
-	acc = simulate_walks(gw, pp$tiled.target, pp$widthdt, gm.out = FALSE, depth = 1,
-		if.interchr = FALSE, alpha = NULL)$dat$value
-	amp = 1.5 * kap / contact_ends_per_bp_1x * aw$s
-	expect_equal(amp * (acc + aw$ap[a$i] * aw$ap[a$j] / aw$Q), a$value, tolerance = 1e-12)
+	tt = pp$tiled.target
+	sim = function(...) simulate_walks(gw, tt, pp$widthdt, gm.out = FALSE, depth = 1.5,
+		conserve = FALSE, ...)$dat
+	a = sim()
+	cis = sim(if.interchr = FALSE)$value
+	bg = 1.5 * interchrom_density * (tt$width * tt$cn)[a$i] * (tt$width * tt$cn)[a$j]
+	expect_equal(a$value, cis + bg, tolerance = 1e-12)
+	expect_identical(sim(alpha = 0.6)$value, a$value)
+})
+
+test_that('conserve = TRUE needs an alpha in (0, 1)', {
+	gw = alpha_toy()
+	for (al in list(NULL, FALSE, 0, 1, NA_real_))
+		expect_error(forward_simulate(gw, alpha = al), 'conserve = FALSE')
 })

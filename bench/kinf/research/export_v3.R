@@ -151,7 +151,7 @@ if (stage=='export'){
 		avail = as.integer(names(rhdf5::h5read(mc, '/resolutions')))
 		res_use = min(avail[avail<=pix])
 		gm = cooler(mc, res=res_use, gr=x$ft)
-		dep = estimate.depthratio(mc, ploidy=ploidy, fit.alpha=FALSE)
+		dep = estimate.depthratio(mc, ploidy=ploidy)
 		prep_data_for_py(gg=x$graph, gm=gm, depth=dep, pix.size=pix, target_region=x$ft,
 			write.to.folder=mk(paste0(outdir, id, '/realdata')))
 		man[[length(man)+1]] = data.table(event_id=id, pair=e$pair, type=e$type,

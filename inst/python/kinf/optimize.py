@@ -202,7 +202,7 @@ def optimize(g, terms, energy=None, T=1.0, chains=16, steps=20000, block=500, se
 	if not np.all(np.isfinite(E)):
 		raise ValueError(f'{int(np.sum(~np.isfinite(E)))} of {C} starting wirings have a '
 			f'non-finite energy (negative predicted counts: a walk whose cis exceeds K '
-			'at this trans ratio); give valid starts (init) or a higher trans.ratio')
+			'at this background fraction); give valid starts (init) or a higher alpha')
 	hist = history_every > 0
 	if hist:  # chains x kept steps (x terms); column 0 = the start
 		ix = np.arange(history_every - 1, block, history_every)

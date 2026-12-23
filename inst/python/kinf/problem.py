@@ -2,7 +2,7 @@
 (Kar), the Hi-C data and forward model, and the exact NLL (full, and incremental as a Term for
 optimize.py).
 
-Encoding (R/backwards.R prep_data_for_py): every copy of every half-node has a unique id (uid,
+Encoding (R/inference.R prep_data_for_py): every copy of every half-node has a unique id (uid,
 0-based). A left half has its OUTER end at its genomic left end and its INNER end at the right end;
 a right half the opposite. Junction copies (ext) join OUTER ends of two uids; at a node with CN > 1
 the free variable is a CN x CN 0/1 permutation joining INNER ends of left copies (rows) to right
@@ -420,7 +420,6 @@ def get_constants(path=_MODEL_PATH):
 			lmin=float(m['lmin']), slope=float(m['slope']), maxval=float(m['maxval']),
 			diag_a=float(m['diag_spline']['a']), diag_b=float(m['diag_spline']['b']),
 			rho=float(m['interchrom_density']),
-			conserve_K=float(m.get('conserve_K', 'nan')),
 			conserve_E=float(m.get('conserve_E', 'nan')),
 			contact_ends_per_bp_1x=float(m.get('contact_ends_per_bp_1x', 'nan')), raw=m)
 		# knots at log(step * k) for integer k (the fastKar spline is fitted on a bp grid):
@@ -603,9 +602,9 @@ def contact_matrix(D, w, dcut=1e10, K=None, C=None):
 def contact_model(D, w, tile_of_copy, w_tile, cn_tile, depth, dcut=1e10, K=None, C=None,
 	trans=None):
 	"""expected counts per reference tile pair (full symmetric ntile x ntile; the R map is its
-	upper triangle): value(p,q) = depth/2 * [ sum_{u in p, v in q} M[u,v] + w_p w_q rho cn_p
-	cn_q ]; with trans = (num, Q) (conserved trans term, conserve_trans()) the trans part is
-	num_p num_q / Q instead."""
+	upper triangle): value(p,q) = depth/2 * [ sum_{u in p, v in q} M[u,v] + bg_pq ]. bg_pq =
+	w_p w_q rho cn_p cn_q (constant background), or num_p num_q / Q with trans = (num, Q)
+	(conserved background, trans_model())"""
 	K = K or get_constants()
 	M = contact_matrix(D, w, dcut, K, C)
 	ntile = w_tile.shape[0]
@@ -619,13 +618,11 @@ def contact_model(D, w, tile_of_copy, w_tile, cn_tile, depth, dcut=1e10, K=None,
 		bg = num[:, None] * num[None, :] / Q
 	return 0.5 * depth * (R + bg)
 
-#### conserved ("balanced") trans term (port of R/conserve.R): every copy-bp has the same total
-#### contacts K; trans takes what cis leaves. Per tile p, num_p = sum over its tile copies of (K w -
-#### I) (I = cis contacts >= 10 kb of the copy along its walk); Q = D S^2 = sum over every half-node
-#### copy of (K w - I) + Q_out (genome outside the graph, conserve.csv); trans pixel = num_p num_q /
-#### Q (= w_p w_q D B_p B_q of R's trans_weights()).
+#### conserved background (port of R/conserve.R): every copy-bp has the same total number of
+#### contacts, the background takes what cis leaves, and alpha = the background fraction
 
-CONSERVE_X0 = 1e4  # contacts below 10 kb are outside the conserved budget (conserve_model())
+# contacts below 10 kb are left out of F and G (.cis_integrals()) and added as conserve_E
+CONSERVE_X0 = 1e4
 
 def _Fc(d, K):
 	x0 = CONSERVE_X0
@@ -642,34 +639,21 @@ def _seg_cis(x1, x2, L, cyc, K):
 	lin = _Gc(x2, K) - _Gc(x1, K) + _Gc(L - x1, K) - _Gc(L - x2, K)
 	return jnp.where(cyc, (x2 - x1) * 2 * _Fc(L / 2, K), lin)
 
-def conserve_trans(hic, kar, K=None):
-	"""(num per tile, Q) of the conserved trans term for the wiring kar (contact_model(trans=))
-	"""
-	# K of the problem's trans ratio, not the JSON's
-	K = K or get_constants()
-	Kb = hic.K
-	e0 = 2 * jnp.asarray(hic.tc_uid)
-	w = jnp.asarray(hic.tc_w)
-	c0, c1 = kar.coord[e0], kar.coord[e0 + 1]
-	xc = c0 + jnp.sign(c1 - c0) * jnp.asarray(hic.offL)  # tile-copy centre along its walk
-	num_tc = Kb * w - _seg_cis(xc - w / 2, xc + w / 2, kar.L[e0], kar.iscyc[e0], K)
-	num = jax.ops.segment_sum(num_tc, jnp.asarray(hic.tc_tile), num_segments=hic.ntile)
-	a, z = kar.coord[0::2], kar.coord[1::2]  # the two ends of every half-node copy
-	x1, x2 = jnp.minimum(a, z), jnp.maximum(a, z)
-	Q = jnp.sum(Kb * (x2 - x1) - _seg_cis(x1, x2, kar.L[0::2], kar.iscyc[0::2], K)) + hic.Q_out
-	return num, Q
-
-def _alpha_trans(hic, kar, K):
-	"""fixed background fraction model (R/conserve.R; derivation and notation
+def trans_model(hic, kar, K=None):
+	"""(num per tile, Q, s) of the conserved background (R/conserve.R; derivation and notation
 	~/public_html/reports/balanced_trans_model): M_IJ = K [(1 - alpha) c_IJ + alpha p_I p_J],
 	alpha p_I = w_I / G - (1 - alpha) f_I. G = copy-bp of the genome (walks + 2 reference copies
 	outside the graph), Gc = all cis ends of the genome (kernel cis >= 10 kb + E per copy-bp
 	below), f_I = cis ends of the copies of tile I / Gc, c_IJ = C_IJ / Gc (C = the kernel's walk
-	contacts, the cis part of the tile map). Returns (num, Q, s) of trans_model(), the map being
-	s [C + num_p num_q / Q]: num = alpha p_I, s = K (1 - alpha) / Gc and Q = alpha (1 - alpha) /
-	Gc, so that s C = K (1 - alpha) c and s num_p num_q / Q = K alpha p_p p_q (K =
+	contacts, the cis part of the tile map). The map is s [C + num_p num_q / Q]: num = alpha p_I,
+	s = K (1 - alpha) / Gc and Q = alpha (1 - alpha) / Gc, so that s C = K (1 - alpha) c and
+	s num_p num_q / Q = K alpha p_p p_q (K =
 	contact_ends_per_bp_1x x depth x G). s = nan if any tile has alpha p_I < 0 (fastKar: error
 	negative_trans), so the state scores +inf."""
+	if not np.isfinite(hic.alpha):
+		raise ValueError('the problem folder has no background fraction (conserve.csv): '
+			're-export with fastKar::prep_data_for_py(), or use conserve=False')
+	K = K or get_constants()
 	al = hic.alpha
 	E = K['conserve_E']
 	a, z = kar.coord[0::2], kar.coord[1::2]
@@ -690,27 +674,14 @@ def _alpha_trans(hic, kar, K):
 	s = jnp.where(jnp.any(ap < -1e-9 * wI / G), jnp.nan, s)
 	return ap, al * (1 - al) / Gc, s
 
-def trans_model(hic, kar, K=None):
-	"""(num per tile, Q, s) of the export's trans model: expected tile map = s [cis + num_p
-	num_q / Q], cis = the kernel's walk contacts. model 'ratio' (previous model):
-	conserve_trans(), s = depth / 2. model 'alpha' (fixed background fraction): _alpha_trans().
-	"""
-	K = K or get_constants()
-	if hic.model == 'alpha':
-		return _alpha_trans(hic, kar, K)
-	num, Q = conserve_trans(hic, kar, K)
-	return num, Q, 0.5 * hic.depth
-
 def full_bins(hic, mu, kar, K=None):
-	"""expected bin map from a cis bin map mu in the convention of nll_term(conserve=True)'s
-	aux[0] (model 'ratio': scaled by depth / 2; 'alpha': unscaled) plus the trans term"""
+	"""expected bin map from the unscaled cis bin map mu (nll_term(conserve=True)'s aux[0])
+	plus the conserved background"""
 	num, Q, s = trans_model(hic, kar, K)
-	return s * (mu +
-		trans_bins(hic, num, Q)) if hic.model == 'alpha' else mu + s * trans_bins(hic, num,
-		Q)
+	return s * (mu + trans_bins(hic, num, Q))
 
 def trans_bins(hic, num, Q):
-	"""to_bins() of the conserved trans tile map num_p num_q / Q (without the depth / 2 factor),
+	"""to_bins() of the background tile map num_p num_q / Q (without the scale s),
 	directly on the bins"""
 	nb = jax.ops.segment_sum(num, jnp.asarray(hic.bin_of_tile), num_segments=hic.nbin)
 	dg = jax.ops.segment_sum(num ** 2, jnp.asarray(hic.bin_of_tile), num_segments=hic.nbin)
@@ -759,26 +730,11 @@ class HiC:
 		h.x_obs[gm['i'].values - 1, gm['j'].values - 1] = np.round(gm['value'].values)
 		h.depth = float(pd.read_csv(folder + 'depth.csv')['x'].iloc[0])
 		h.purity = float(pd.read_csv(folder + 'purity.csv')['x'].iloc[0])
-		# genome outside the graph's nodes, for the conserved trans term (older
-		# exports have none)
-		h.Q_out = float(rd('conserve')['Q_out'].iloc[0]) if os.path.exists(folder +
-			'conserve.csv') else float('nan')
-		# library trans ratio and its per copy-bp budget K (older exports:
-		# ratio 1, K of the model JSON)
-		cv = rd('conserve') if os.path.exists(folder + 'conserve.csv') else None
-		new = cv is not None and 'trans_ratio' in cv.columns
-		h.trans_ratio = float(cv['trans_ratio'].iloc[0]) if new else 1.0
-		h.K = float(cv['K'].iloc[0]) if new else get_constants()['conserve_K']
-		# trans model of the export: 'alpha' (fixed background fraction, fastKar default)
-		# or 'ratio' (previous; folders without a model column)
-		h.model = (str(cv['model'].iloc[0]) if cv is not None and 'model' in cv.columns
-			else 'ratio')
-		if h.model == 'alpha':
-			h.alpha = float(cv['alpha'].iloc[0])
-			h.cis_out = float(cv['cis_out'].iloc[0])
-			h.G_out = float(cv['G_out'].iloc[0])
-			assert np.isfinite(get_constants()['conserve_E']), \
-				'model JSON without conserve_E: rerun scripts/export_kinf_model.R'
+		# conserved background: alpha, and the genome outside the graph's nodes; nan (conserve=False
+		# only) without conserve.csv or in exports of the removed trans.ratio model
+		cv = rd('conserve') if os.path.exists(folder + 'conserve.csv') else {}
+		h.alpha, h.cis_out, h.G_out = (float(cv[k].iloc[0]) if k in cv else float('nan')
+			for k in ('alpha', 'cis_out', 'G_out'))
 		assert h.purity == 1.0, 'purity < 1 not ported'
 		return h
 
@@ -830,26 +786,16 @@ def tc_circ(hic, kar, I, J):
 
 def expected_map(hic, kar, dcut=1e10, conserve=True):
 	"""expected counts, full symmetric tile x tile map (R map = upper triangle), for the wiring
-	kar; conserve: the conserved trans term (as forward_simulate(conserve = TRUE))"""
+	kar; conserve: conserved background, else constant (as forward_simulate(conserve =))"""
 	a = jnp.arange(len(hic.tc_uid))
 	I, J = a[:, None], a[None, :]
-	if getattr(hic, 'model', 'ratio') == 'alpha':
-		if not conserve: raise ValueError('a fixed background fraction export (model '
-			'alpha) needs conserve = True')
+	depth, trans = hic.depth, None
+	if conserve:
 		num, Q, s = trans_model(hic, kar)
-		return contact_model(tc_dist(hic, kar, I, J), jnp.asarray(hic.tc_w),
-			jnp.asarray(hic.tc_tile), jnp.asarray(hic.tile_w),
-			jnp.asarray(hic.tile_cn), 2 * s, dcut,
-			K=get_constants(),
-			C=tc_circ(hic, kar, I, J), trans=(num, Q))
+		depth, trans = 2 * s, (num, Q)
 	return contact_model(tc_dist(hic, kar, I, J), jnp.asarray(hic.tc_w),
-		jnp.asarray(hic.tc_tile),
-		jnp.asarray(hic.tile_w), jnp.asarray(hic.tile_cn),
-		hic.depth, dcut,
-		K=dict(get_constants(),
-			rho=get_constants()['rho'] * hic.trans_ratio), C=tc_circ(hic, kar, I, J),
-		trans=conserve_trans(hic,
-			kar) if conserve else None)
+		jnp.asarray(hic.tc_tile), jnp.asarray(hic.tile_w), jnp.asarray(hic.tile_cn),
+		depth, dcut, C=tc_circ(hic, kar, I, J), trans=trans)
 
 def score_pixels(hic, diag=False):
 	"""upper-triangle pixels that are scored: both bins kept
@@ -866,7 +812,7 @@ def nll_of_bins(hic, mu, theta=2.0, weighted=True, diag=False):
 	(HiC.load). diag: include the diagonal (self-)pixels (compmaps(if.diag = TRUE)); default
 	False (= compmaps(if.diag = FALSE)). Only pixels between kept bins
 	(hic.bin_keep; = compmaps(mask = keep)). +inf if any bin pair of the map (scored or not) has
-	a negative expected count: possible at a low trans ratio, when a long walk's cis exceeds K;
+	a negative or nan expected count (negative background, trans_model());
 	the search rejects such states (nb_logpmf gives them log p = 0)"""
 	w = hic.bin_w
 	n = hic.nbin
@@ -874,7 +820,7 @@ def nll_of_bins(hic, mu, theta=2.0, weighted=True, diag=False):
 		n))
 	tri = jnp.asarray(score_pixels(hic, diag))
 	L = -jnp.sum(jnp.where(tri, wp * nb_logpmf(jnp.asarray(hic.x_obs), mu, theta), 0.0))
-	# nan: negative trans in the alpha model
+	# nan: negative background
 	return jnp.where(jnp.any(mu < 0) | jnp.any(jnp.isnan(mu)), jnp.inf, L)
 
 def nll(g, hic, b, theta=2.0, weighted=True, conserve=True, diag=False):
@@ -893,20 +839,18 @@ def nll_term(g, hic, dcut=1e10, theta=2.0, weighted=True,
 	fixed-capacity buffer chosen by lax.switch over a ladder of capacities (so the update cannot
 	be vmapped efficiently); the change of the tile map is summed into the bins of tiles(S)
 	(to_bins).
-	conserve: the conserved trans term (expected_map(conserve=True)). Every move changes Q,
-	hence every trans pixel, so aux[0] is the CIS bin map (updated as above) and each update
-	rebuilds the trans bin map (trans_bins) and the full NLL (exact).
+	conserve: conserved background. Every move changes Q and s, hence every pixel, so aux[0] is
+	the unscaled CIS bin map (updated as above) and each update rebuilds the background
+	(trans_bins) and the full NLL (exact). conserve=False: constant background, only the changed
+	pixels are rescored.
 	diag: score the diagonal (self-)pixels too (default False, as nll_of_bins)."""
 	K = get_constants()
 	var_a = jnp.asarray(g.var_a)
 	ntc = len(hic.tc_uid)
 	ntile = hic.ntile
 	nbin = hic.nbin
-	am = getattr(hic, 'model', 'ratio') == 'alpha'
-	if am and not conserve: raise ValueError('a fixed background fraction export (model alpha) '
-		'needs conserve = True')
-	# model alpha: the cis map is kept unscaled (the scale depends on the wiring)
-	hd = 1.0 if am else 0.5 * hic.depth
+	# conserve: the cis map is kept unscaled (the scale depends on the wiring)
+	hd = 1.0 if conserve else 0.5 * hic.depth
 	Lu = jnp.asarray(2 * hic.tc_uid)
 	tc_w = jnp.asarray(hic.tc_w)
 	tile_of = jnp.asarray(hic.tc_tile)
@@ -965,7 +909,7 @@ def nll_term(g, hic, dcut=1e10, theta=2.0, weighted=True,
 
 	full = lambda mu_cis, kar: full_bins(hic, mu_cis, kar, K)
 	def init(kar):
-		if am:  # aux[0] = unscaled cis map
+		if conserve:  # aux[0] = unscaled cis map
 			a = jnp.arange(ntc)
 			I, J = a[:, None], a[None, :]
 			mu = to_bins(hic,
@@ -976,9 +920,6 @@ def nll_term(g, hic, dcut=1e10, theta=2.0, weighted=True,
 					C=tc_circ(hic, kar, I, J), trans=(jnp.zeros(ntile), 1.0)))
 			return mu, nll_of_bins(hic, full(mu, kar), theta, weighted, diag)
 		mu = to_bins(hic, expected_map(hic, kar, dcut, conserve))
-		if conserve:  # aux[0] = cis map
-			mu = mu - hd * trans_bins(hic, *conserve_trans(hic, kar, K))
-			return mu, nll_of_bins(hic, full(mu, kar), theta, weighted, diag)
 		return mu, nll_of_bins(hic, mu, theta, weighted, diag)
 	def update(aux, ko, kn, i, j):
 		tcw = ko.wid[Lu]

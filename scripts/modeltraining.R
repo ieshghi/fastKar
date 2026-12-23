@@ -152,7 +152,7 @@ suppressMessages(devtools::load_all(pkg, quiet = TRUE))
 # x kept fractions f_i f_j. Trans pixels in closed form, the same terms (2 depth/2 s ap_i ap_j / Q, from .alpha_weights() on the
 # whole reference genome). Observed = kept x kept 10 kb counts. (Previous model, 2026-11-17: theta_kept_conserve.rds.)
 ea = estimate.alpha(hic.file, mask = mask.file); cat('estimate.alpha: alpha', ea$alpha, ' depth', ea$depth, ' K', ea$K, ' v', ea$v, '\n')
-cm = conserve_model(); Lref = cm$chrlen; Gref = 2 * sum(Lref); cisref = 2 * sum(.conserve_refint(cm, 0, Lref, Lref))
+cm = .cis_integrals(); Lref = conserve_chrlen_hg38; Gref = 2 * sum(Lref); cisref = 2 * sum(.conserve_refint(cm, 0, Lref, Lref))
 aw_of = function(t) .alpha_weights(2 * .conserve_refint(cm, t$start - 1, t$end, .conserve_lengths(t$seqnames, NULL, t$end)), 2 * t$w, cisref, Gref, ea$alpha)
 theta_px = function(rr, frac){
 	f = as.integer(rr/fine)

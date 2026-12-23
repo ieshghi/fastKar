@@ -38,7 +38,7 @@ forward_pixel_cpp <- function(wa, wb, dist, z, lmin, slope, maxval, maxval_densi
 
 #' Cumulative integrals of the Hi-C point density rho (power law below the first knot, spline, 1/d
 #' tail above maxval): F(s) = int_{s0}^{s} rho and G(s) = int_{s0}^{s} F, s0 = exp(lmin); the
-#' kernel's pixel integral is built from G. Used by conserve_model() (R/conserve.R).
+#' kernel's pixel integral is built from G. Used by .cis_integrals() (R/conserve.R).
 forward_FG_cpp <- function(s, z, lmin, slope, maxval, maxval_density) {
     .Call(`_fastKar_forward_FG_cpp`, s, z, lmin, slope, maxval, maxval_density)
 }

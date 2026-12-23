@@ -12,11 +12,7 @@ estimate.depthratio(
   purity = 1,
   calib = fastKar::depth_calibration,
   chrs = c(1:22, "X"),
-  mc.cores = 1,
-  fit.alpha = TRUE,
-  seeds = 42:44,
-  n_min = 100,
-  bounds = c(0.2, 10)
+  mc.cores = 1
 )
 }
 \arguments{
@@ -38,28 +34,16 @@ the shipped depth_calibration)}
 
 \item{chrs}{chromosomes used}
 
-\item{mc.cores}{cores over chromosome pairs (.hic)}
-
-\item{fit.alpha}{also fit the library's trans ratio (below): the trans density relative to
-GM12878 that reproduces the observed trans:cis ratio of quiet regions (needs gg; 1 Mb
-resolution). The depth is then depth1 x K(1) / K(trans.ratio), which keeps the expected total
-of the conserved model at the observed one: depth and trans.ratio must be used together.
-Without gg, or when the fit fails, trans.ratio = 1 and depth = depth1 (a failed fit warns).}
-
-\item{seeds}{one random karyotype per seed; trans.ratio = the median of their fits}
-
-\item{n_min}{fewest quiet bins for a fit}
-
-\item{bounds}{trans.ratio searched here; for each seed the lower end is raised to where every
-1 Mb tile of its karyotype keeps a trans budget >= 1\% of K; a root outside gives that bound.
-Median at a bound: converged = FALSE and a warning.}
+\item{mc.cores}{accepted, not used}
 }
 \value{
-fit.alpha = FALSE: depth (numeric, with attributes N, content (kept copy-bp), kept_bp).
-TRUE: list(depth, trans.ratio, converged, reason, depth1, fit = modal_cn, n_bins, R_obs,
-R_mod1, lower, per.seed, cis_obs_mod, trans_obs_mod, leak)
+depth (numeric, with attributes N, content (kept copy-bp), kept_bp)
 }
 \description{
+For the constant background (conserve = FALSE). The conserved model's depth comes with alpha from
+estimate.alpha().
+}
+\details{
 depth = N / (calib x C). N = contacts between distinct kept 10 kb bins (each pixel once; the
 10 kb self-pixels are left out, so library differences in very short-range contacts do not set
 the depth), C = kept copy-bp (sum over kept bins of bp x CN: graph node CN where the graph has
@@ -68,5 +52,4 @@ A bin is kept if < half of it is in the reference mask. calib = contacts per kep
 unit depth on GM12878 at the training depth (valid-pair coverage, per scripts/modeltraining.R),
 so GM12878 returns the training depth and depth is in GM12878-equivalent valid-pair coverage.
 forward_simulate() takes this depth and halves it to the haploid depth.
-Replaces the old formula (sum of the 1 Mb map x 300 / 3e9 x 2 / ploidy).
 }

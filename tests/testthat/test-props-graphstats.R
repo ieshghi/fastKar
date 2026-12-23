@@ -1,4 +1,5 @@
-## Property tests for R/graphstats.R, independent of the oracle:
+## Property tests for R/sampling.R, R/identifiability.R and R/longreads.R, independent of the
+## oracle:
 ##  * local.sampling walk sets are decompositions of the
 ##    graph: every node is visited exactly CN times;
 ##  * edit_dist_cpp is symmetric and zero on identical inputs;
@@ -56,8 +57,8 @@ test_that('edit_dist_cpp is symmetric and zero on identical inputs', {
 		use = nid[seq(1, length(nid), by = 2)]
 		for (k in seq_along(gws)[1:min(3, length(gws))]) {
 			expect_equal(opt('edit_dist_cpp')(gws[[k]], gws[[k]]), 0, info = nm)
-			expect_equal(opt('edit_dist_cpp')(gws[[k]], gws[[k]], use.nodes = use,
-				constpenalty = TRUE), 0, info = nm)
+			expect_equal(opt('edit_dist_cpp')(gws[[k]], gws[[k]], use.nodes = use), 0,
+				info = nm)
 			if (k > 1) {
 				expect_equal(opt('edit_dist_cpp')(gws[[1]], gws[[k]]),
 					opt('edit_dist_cpp')(gws[[k]], gws[[1]]),

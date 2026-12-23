@@ -106,7 +106,6 @@ Three metrics quantify "closeness" between karyotypes:
 | function           | distance                                  | what it measures                                            |
 |--------------------|-------------------------------------------|-------------------------------------------------------------|
 | `edit_dist_cpp`    | walk-set edit distance (bp)               | Hungarian assignment over Needleman-Wunsch alignment costs  |
-| `hic_kl`           | Hi-C KL                                   | NB divergence between simulated Hi-C maps                   |
 | `longread_kl`      | long-read KL                              | KL between pseudo-read distributions at a given read length |
 
 ![distance matrices](man/figures/fig_distance_matrices.png)
@@ -196,8 +195,8 @@ chain's NLL every n proposals (`fit$history`) for convergence plots.
 
 `gg` must have node and junction copy numbers (`loosefix()` it first). With `truth =` (a gWalk on `gg`, for
 simulations) the summary also reports the NLL gap to the truth and whether it was recovered exactly.
-`conserve = TRUE` scores with the balanced (contact-conserving) trans term, as `forward_simulate(conserve = TRUE)`;
-the default follows `getOption('fastKar.conserve', TRUE)`.
+`conserve = TRUE` scores with the contact-conserving background (its fraction `alpha` is fitted with the depth),
+`conserve = FALSE` with a constant background, as in `forward_simulate()`; the default follows `getOption('fastKar.conserve', TRUE)`.
 
 ### On a Slurm cluster
 
@@ -226,11 +225,12 @@ drivers (benchmark exports, search with a known truth, delta-NLL and walk-distan
 
 ## Where to go next
 
-* `R/graphstats.R` — sampling (`sample.gwalks`), karyotype hashing, walk-to-walk distances
+* `R/sampling.R` — sampling karyotypes (`sample.gwalks`, `local.sampling`)
+* `R/identifiability.R` — walk-to-walk distances (`edit_dist_cpp`), local identifiability
 * `R/forward.R` — forward simulation (`forward_simulate`)
 * `R/comparisons.R` — likelihood and noise (`compmaps`, `make_noisymap`, `callloops`)
-* `R/backwards.R` — fitting against observed Hi-C (`bestfit_search`, `prep_data_for_py`)
-* `R/kinf.R`, `inst/python/kinf/` — karyotype inference by search (`install_kinf`, `infer_karyotype`)
+* `R/inference.R`, `inst/python/kinf/` — karyotype inference by search (`install_kinf`, `infer_karyotype`,
+  `prep_data_for_py`)
 * `R/tests.R` — synthetic graph constructors (`make_threeway_repdup`, `gimme_bfb`, `makerepdup`)
 * `tests/testthat/` — regression and correctness tests
   (run against the latest gGnome master, i.e. `devtools::load_all('~/git/gGnome')` as `~/.Rprofile` does by

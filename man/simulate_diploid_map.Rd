@@ -13,7 +13,6 @@ simulate_diploid_map(
   gm.out = TRUE,
   conserve = getOption("fastKar.conserve", TRUE),
   seqlengths = NULL,
-  trans.ratio = 1,
   alpha = getOption("fastKar.alpha", alpha_gm12878)
 )
 }
@@ -23,7 +22,7 @@ seqnames, width, and tile.id columns}
 
 \item{if.comps}{boolean setting whether or not to simulate compartments (currently unsupported)}
 
-\item{depth}{per-haploid-copy depth, i.e. estimate.depthratio() / 2, as in simulate_walks()}
+\item{depth}{per-haploid-copy depth, i.e. estimate.alpha()'s depth / 2, as in simulate_walks()}
 
 \item{model}{0 (Hi-C); long-read models (model > 0) are not supported here, so forward_simulate()
 with purity < 1 needs model = 0}
@@ -33,20 +32,13 @@ simulate_walks()}
 
 \item{gm.out}{boolean, chooses whether to return a gMatrix or a list with gr/dat data.tables}
 
-\item{conserve}{contact-conserving trans term (reference_trans_weights() in place of CN 2);
-default getOption('fastKar.conserve', TRUE)}
+\item{conserve}{as simulate_walks()}
 
 \item{seqlengths}{optional chromosome lengths for the reference positions under conserve (else
 hg38 calibration lengths)}
 
-\item{trans.ratio}{the library's trans density relative to GM12878 (R/conserve.R), as fitted by
-estimate.depthratio() together with depth; scales interchrom_density (also with conserve =
-FALSE). Default 1}
-
-\item{alpha}{background fraction of all contacts: fixed background fraction model (R/conserve.R;
-conserve and trans.ratio are then not used, depth is per copy-bp in GM12878 units). Default:
-option fastKar.alpha, else GM12878's 0.325. NULL or FALSE: the previous model, which the
-default also gives way to when trans.ratio, conserve = FALSE or model > 0 is set}
+\item{alpha}{background fraction of all contacts (conserve = TRUE only), as fitted by
+estimate.alpha() together with depth. Default: option fastKar.alpha, else GM12878's 0.325}
 }
 \value{
 either a gMatrix or a list with tiled target and contact data.table
@@ -57,4 +49,9 @@ reference homologs through make_diploid_walks() + simulate_walks(), but it
 takes the already-prepared tile table from prep_for_sim() and computes the
 diploid signal directly in reference coordinates.  Using the tumor simulation
 tiling makes the normal and tumor data.tables directly combinable by pixel id.
+}
+\details{
+Every position has 2 copies, on two separate molecules, each a whole reference chromosome. On an
+allelic tiling (one tile per haplotype at each position) the 2 copies are split evenly over the
+tiles of the position.
 }

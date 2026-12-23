@@ -4,86 +4,11 @@
 #include <cstdlib>
 using namespace Rcpp;
 
-// -----------------------------
-// Core alignment (fast DP)
-// -----------------------------
-double alignscore_core(const IntegerVector& x,
-	const IntegerVector& y,
-	const NumericVector& penalty) {
-
-	int n = x.size();
-	int m = y.size();
-
-	NumericVector gx(n), gy(m);
-
-	for (int i = 0; i < n; i++) {
-		gx[i] = penalty[ std::abs(x[i])-1 ];
-	}
-	for (int j = 0; j < m; j++) {
-		gy[j] = penalty[ std::abs(y[j])-1 ];
-	}
-
-	NumericVector prev(m + 1), curr(m + 1);
-
-	for (int j = 1; j <= m; j++) {
-		prev[j] = prev[j - 1] + gy[j - 1];
-	}
-
-	for (int i = 1; i <= n; i++) {
-
-		curr[0] = prev[0] + gx[i - 1];
-		int xi = x[i - 1];
-		double gxi = gx[i - 1];
-
-		for (int j = 1; j <= m; j++) {
-
-			double gyj = gy[j - 1];
-
-			double match = prev[j - 1] +
-				(xi == y[j - 1] ? 0.0 : (gxi + gyj));
-
-			double del = prev[j] + gxi;
-			double ins = curr[j - 1] + gyj;
-
-			double best = match > del ? match : del;
-			curr[j] = best > ins ? best : ins;
-		}
-
-		std::swap(prev, curr);
-	}
-
-	return prev[m];
-}
-// -----------------------------
-// reverse-complement score
-// -----------------------------
-double alignscore_compl_core(const IntegerVector& x,
-	const IntegerVector& y,
-	const NumericVector& penalty) {
-
-	double s1 = alignscore_core(x, y, penalty);
-
-	if (y.size() == 0) return s1;
-
-	int m = y.size();
-	IntegerVector y2(m);
-
-	for (int i = 0; i < m; i++) {
-		y2[i] = -y[m - 1 - i];
-	}
-
-	double s2 = alignscore_core(x, y2, penalty);
-
-	return s1 > s2 ? s1 : s2;
-}
-
-// -----------------------------
-// COST MATRIX
-// -----------------------------
-// Same scores as calling alignscore_compl_core() for every (i, j) (the reference loop, kept above),
-// computed without per-pair R allocations: each walk's penalties and each y's reverse complement
-// are built once, and the DP rows are reused. The DP performs the same floating-point operations
-// in the same order, so every entry is bit-identical.
+// Edit cost of every pair of walks (x, y): the bp to delete and insert to turn x into y, in the
+// better of the two orientations of y (as given, or reversed with all signs flipped). penalty =
+// minus the cost of each node, by node id.
+// dp_score() is a global alignment: a node of x is matched to the same node of y (same strand) at
+// no cost, or deleted; a node of y that is not matched is inserted. It returns minus the cost.
 namespace {
 	struct Seq {
 		std::vector<int> v, rc;

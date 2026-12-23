@@ -2,7 +2,7 @@
 % Please edit documentation in R/forward.R
 \name{simulate_map}
 \alias{simulate_map}
-\title{Simulate Hi-C data using spline trained on Rao 2014 data}
+\title{Map of a single walk in its own coordinates, written in R}
 \usage{
 simulate_map(walk.dt, is.circular = FALSE, model = 0)
 }
@@ -19,5 +19,6 @@ in bp)}
 data.table of long-format gMatrix with columns i,j,id,value
 }
 \description{
-Simulate Hi-C data using spline trained on Rao 2014 data
+The simulations use forward_walks_cpp(); this version of the same calculation is the reference
+that the tests compare it with.
 }

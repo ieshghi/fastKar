@@ -2,20 +2,17 @@
 % Please edit documentation in R/conserve.R
 \name{conserve_outside}
 \alias{conserve_outside}
-\title{Contribution of the genome outside a graph's nodes to D S^2 of the conserved trans term}
+\title{Genome outside a graph's nodes, as 2 reference copies}
 \usage{
-conserve_outside(gg, trans.ratio = 1)
+conserve_outside(gg)
 }
 \arguments{
 \item{gg}{gGraph}
-
-\item{trans.ratio}{as conserve_model()}
 }
 \value{
-list(Q_out, outside_bp)
+list(cis = their cis contacts (>= 10 kb), bp = their copy-bp)
 }
 \description{
-Chromosomes 1-22 + X at the graph's own lengths (else the calibration lengths), minus the
-graph's nodes, as 2 reference copies: Q_out = sum 2 (K w - I_ref). Used by trans_weights() and
-written by prep_data_for_py() for kinf.
+Chromosomes 1-22 + X at the graph's own lengths (else the hg38 lengths), minus the graph's nodes.
+Used by .walk_cis() and written by prep_data_for_py() for kinf.
 }

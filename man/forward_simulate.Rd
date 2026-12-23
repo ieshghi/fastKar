@@ -18,7 +18,6 @@ forward_simulate(
   gm.out = T,
   prepped = NULL,
   conserve = getOption("fastKar.conserve", TRUE),
-  trans.ratio = 1,
   alpha = getOption("fastKar.alpha", alpha_gm12878)
 )
 }
@@ -42,7 +41,7 @@ Parallelize over candidates instead.}
 \item{if.sum}{boolean deciding whether to sum the simulated Hi-C signal from all walks or whether
 to return a list of Hi-C maps (defaults to TRUE)}
 
-\item{depth}{Hi-C depth as returned by estimate.depthratio() (defaults to 1); halved here to the
+\item{depth}{Hi-C depth as returned by estimate.alpha() (defaults to 1); halved here to the
 per-haploid-copy depth that simulate_walks() and simulate_diploid_map() take}
 
 \item{purity}{tumor purity/fraction of the sample explained by the supplied walks (defaults to
@@ -62,18 +61,13 @@ returning a gMatrtix)}
 reused instead of tiling again (target_region, pix.size and if.comps are then not used for
 tiling)}
 
-\item{conserve}{use the contact-conserving trans term (R/conserve.R): every copy-bp has the same
-total contacts, so copies that lose cis (circles, short walks, walk ends) get more trans.
-Default getOption('fastKar.conserve', TRUE)}
+\item{conserve}{TRUE: contact-conserving background (R/conserve.R): every copy-bp has the same
+total contacts, so copies that lose cis (circles, short walks, walk ends) get more background.
+FALSE (sanity checks): constant background rate x CN_i x CN_j. Default
+getOption('fastKar.conserve', TRUE)}
 
-\item{trans.ratio}{the library's trans density relative to GM12878 (R/conserve.R), as fitted by
-estimate.depthratio() together with depth; scales interchrom_density (also with conserve =
-FALSE). Default 1}
-
-\item{alpha}{background fraction of all contacts: fixed background fraction model (R/conserve.R;
-conserve and trans.ratio are then not used, depth is per copy-bp in GM12878 units). Default:
-option fastKar.alpha, else GM12878's 0.325. NULL or FALSE: the previous model, which the
-default also gives way to when trans.ratio, conserve = FALSE or model > 0 is set}
+\item{alpha}{background fraction of all contacts (conserve = TRUE only), as fitted by
+estimate.alpha() together with depth. Default: option fastKar.alpha, else GM12878's 0.325}
 }
 \value{
 either a gMatrix (gm.out = if.sum = T), a list of gMatrices (gm.out = T, if.sum = F), a

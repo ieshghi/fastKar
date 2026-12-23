@@ -25,5 +25,8 @@ coordinates, and compartment identity, and "widthdt", a data.table containing th
 nodes from the input gGraph
 }
 \description{
-Tile target region and prepare data necessary for Hi-C simulation.
+The target is cut every pix.size bp and also at every node boundary, so that each tile lies in
+one node and has one CN. Tiles next to a boundary are therefore narrower than pix.size. On an
+allelic graph (separate h1 / h2 nodes at the same coordinates) each position gets one tile per
+haplotype.
 }

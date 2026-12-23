@@ -35,16 +35,15 @@ def amp_trans_nll(g, hic, roles, theta=2.0, caps=(256, 512, 1024, 2048, 4096, 81
 	chunk=256):
 	"""NB NLL (kinf's: theta, pixel weight widthprod / median width^2, rounded counts) of the
 	pixels amplicon bin x background bin on different reference chromosomes, as an incremental
-	Term. Expected = depth / 2 [cis along the walks + conserved trans num_A num_B / Q], the same
+	Term. Expected = s [cis along the walks + background num_A num_B / Q], the same
 	as expected_map(conserve=True), computed only on A x B: aux = (cis A x B bin map without
 	depth / 2, NLL). A move changes cis only for copies on the walks through the two swapped
 	rows (A and B copies on them gathered into fixed-capacity buffers, capacity by lax.switch,
 	chosen per side; rows in chunks to bound memory); the trans part is rebuilt every move. Bins
-	with bin_keep False are dropped. +inf if any tiled bin's trans budget is negative (negative
-	trans counts; only A x B is computed, so the budgets stand for the map)."""
+	with bin_keep False are dropped. +inf if any tile's background is
+	negative (trans_model(): s nan)."""
 	import problem as pr
 	K = pr.get_constants()
-	am = getattr(hic, 'model', 'ratio') == 'alpha'
 	keep = np.asarray(hic.bin_keep, bool)
 	Ab = np.nonzero(roles['A'] & keep)[0]
 	Bb = np.nonzero(roles['B'] & keep)[0]
@@ -91,9 +90,8 @@ def amp_trans_nll(g, hic, roles, theta=2.0, caps=(256, 512, 1024, 2048, 4096, 81
 		num, Q, s = pr.trans_model(hic, kar, K)
 		nb = jax.ops.segment_sum(num, bot, num_segments=hic.nbin)
 		mu = s * (cis + nb[Aj][:, None] * nb[Bj][None, :] / Q)
-		# model alpha: fastKar's rule (any tile); ratio: any tiled bin's budget
-		bad = jnp.isnan(s) if am else jnp.any(nb < 0)
-		return jnp.where(bad, jnp.inf, -jnp.sum(W * pr.nb_logpmf(Xj, mu, theta)))
+		# s nan: a tile with negative background
+		return jnp.where(jnp.isnan(s), jnp.inf, -jnp.sum(W * pr.nb_logpmf(Xj, mu, theta)))
 	# capacity per side, chosen independently
 	capA = [c for c in (64, ) + tuple(caps) if c < nA] + [nA]
 	capB = [c for c in caps if c < nB] + [nB]
@@ -155,7 +153,7 @@ def amplicon_loss(g, hic, amplicon_bin, cov, bins=None, sigma=None, ref=None,
 	vector); one of the two is needed. aux = (cis vector, amp_trans_nll's NLL (unused), value):
 	the cis vector is amp_trans_nll's incremental cis (a move recomputes the copies on the two
 	walks through the swapped rows), the trans row and the scale s are rebuilt every move
-	(O(bins)); s does not cancel. +inf if the trans budget is negative (model alpha: s nan) or
+	(O(bins)); s does not cancel. +inf if any background is negative (s nan) or
 	Yhat_aj <= 0 on a scored bin.
 	info: return (Term, dict(sigma, bins = the j (sorted), scored = mask of the j with X_aj > 0,
 	X = X_aj, Y = data Y_aj, pred = jitted kar -> Yhat_aj over bins)). cen:
@@ -193,12 +191,11 @@ def amplicon_loss(g, hic, amplicon_bin, cov, bins=None, sigma=None, ref=None,
 	lyj = jnp.asarray(ly)
 	Jj = jnp.asarray(J)
 	bot = jnp.asarray(hic.bin_of_tile)
-	am = hic.model == 'alpha'
 	def row(cis, kar):  # M_aj over J, and the bad-state flag
 		num, Q, s = pr.trans_model(hic, kar, K)
 		nb = jax.ops.segment_sum(num, bot, num_segments=hic.nbin)
 		return s * (cis[0] +
-			nb[amplicon_bin] * nb[Jj] / Q), (jnp.isnan(s) if am else jnp.any(nb < 0))
+			nb[amplicon_bin] * nb[Jj] / Q), jnp.isnan(s)
 	def resid0(cis, kar):
 		m, bad = row(cis, kar)
 		e = m[okj]
@@ -290,7 +287,7 @@ def amplicon_nb(g, hic, roles, cov, theta, info=False):
 	  X_ab ~ NB(mean = v_a v_b M_ab / (lam cn_a lam cn_b), theta),
 	the prediction of amplicon_loss() with the coverage correction moved into the mean, so the
 	noise follows the counts and pixels with X_ab = 0 are scored. theta: one value per sample
-	(quiet_theta()). cov = load_bin_coverage(bin_coverage.csv). +inf if the trans budget is
+	(quiet_theta()). cov = load_bin_coverage(bin_coverage.csv). +inf if any background is
 	negative or the mean is 0 on a pixel with counts.
 	info: return (Term, dict(rows, cols, X, mean = jitted kar -> NB mean, rows x cols))."""
 	import problem as pr
@@ -307,12 +304,11 @@ def amplicon_nb(g, hic, roles, cov, theta, info=False):
 	f = v / (lam * np.maximum(cn, 1))
 	scale = jnp.asarray(f[A][:, None] * f[B][None, :])
 	Aj, Bj, bot = jnp.asarray(A), jnp.asarray(B), jnp.asarray(hic.bin_of_tile)
-	am = hic.model == 'alpha'
 	def mean(cis, kar):
 		num, Q, s = pr.trans_model(hic, kar, K)
 		nb = jax.ops.segment_sum(num, bot, num_segments=hic.nbin)
 		m = scale * s * (cis + nb[Aj][:, None] * nb[Bj][None, :] / Q)
-		return m, (jnp.isnan(s) if am else jnp.any(nb < 0))
+		return m, jnp.isnan(s)
 	def value(cis, kar):
 		m, bad = mean(cis, kar)
 		bad = bad | jnp.any((X > 0) & ~(m > 0))

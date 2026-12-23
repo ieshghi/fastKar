@@ -11,7 +11,7 @@
 	# / of copy-bp); the model's coverage of a bin is lam x its copy-bp (conservation: every
 	# copy-bp has the same number of ends whatever the walks). Returns data.table(bin (0-based),
 	# v, kcbp, lam), one row per bin.
-	nochr = function(g) GRanges(gsub('^chr', '', as.character(seqnames(g))), ranges(g))
+	nochr = .bare_gr
 	b = .map_bins(hic, mask, chrs)[, quiet:=FALSE]
 	e = .map_ends(hic, b, chrs, per_bin=TRUE)$E
 	nd = data.table::as.data.table(gg$nodes$dt)[,
@@ -349,4 +349,21 @@ fastKar_centromeres = function(gg, build=NULL){
 	d = data.table::fread(f, skip='seqnames')
 	if (any(grepl('^chr', names(sl)))){d[, seqnames := paste0('chr', seqnames)]}
 	GRanges(d$seqnames, IRanges(d$start, d$end))
+}
+
+## `gr` with the chromosome lengths of graph `gg`, so that padding it (gr + x, then streduce) stops
+## at the chromosome ends. parse.gr() takes them from DEFAULT_GENOME / DEFAULT_BSGENOME, and without
+## either it ends each chromosome at gr's own last base, which cuts any padding on the right.
+## Chromosomes the graph has no length for get its last node end; chromosomes not in the graph are
+## left as they are.
+graph_seqlengths = function(gr, gg){
+	ngr = gg$nodes$gr
+	sl = GenomeInfoDb::seqlengths(ngr)
+	nend = tapply(end(ngr), as.character(seqnames(ngr)), max)
+	sl[is.na(sl)] = nend[names(sl)[is.na(sl)]]
+	lv = intersect(GenomeInfoDb::seqlevels(gr), names(sl)[!is.na(sl)])
+	s = GenomeInfoDb::seqlengths(gr)
+	s[lv] = sl[lv]
+	GenomeInfoDb::seqlengths(gr) = s
+	gr
 }

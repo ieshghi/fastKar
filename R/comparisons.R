@@ -158,26 +158,6 @@
 
 ## ---------------------------------------------------------------------------------------------
 
-call_gwalk_longreads = function(longreads, gwa, gwb, readL, depth){
-	longreads_aswords = unlist(lapply(longreads, function(r){paste0(r, collapse='|')}))
-	pq = longread_probdist(list(gwa, gwb), readL)
-	p_a = pq[[1]]
-	p_b = pq[[2]]
-
-	loglikratio = sum(log(p_a[longreads_aswords]) - log(p_b[longreads_aswords]))
-	if (loglikratio > 0){
-		called_gw = gwa
-	}else if (loglikratio < 0){
-		called_gw = gwb
-	}else{
-		called_gw = sample(list(gwa, gwb))
-	}
-	simdata = liktest_separable_lr(gwa, gwb, readL=readL, depth=depth)
-	return(list(called_gw = called_gw, loglikratio = loglikratio,
-		sim_error_rate = simdata$error_rate, gwa_llr = simdata$gwa_ratios,
-		gwb_llr = simdata$gwb_ratios))
-}
-
 # if.diag: score the diagonal pixels (TRUE for long-read maps)
 liktest_separable = function(map_a, map_b, theta=2, nsamp = 20, mc.cores=1, error.thresh = NULL,
 	if.diag=FALSE){
@@ -251,6 +231,10 @@ kl_nb <- function(mu1, mu2, r=2, tinyval=1e-10, ifsum=T) {
 #' Per-pixel NB NLL (or KL) of map_exp under map_theory, both on map_exp's bins, each pixel weighted
 #' by its area width_i * width_j / area0. area0 defaults to the squared median bin width of map_exp,
 #' so on evenly spaced observed bins every weight is 1 (only partial bins differ)
+#'
+#' KL divergence between the Hi-C maps of two karyotypes a and b: simulate both with
+#' forward_simulate() on the same target_region and pix.size, then
+#' compmaps(map_a, map_b, return_kl = TRUE, ifsum = TRUE, area0 = pix.size^2)
 #' @param mask NULL (score every pixel); a logical per bin of map_exp$gr (TRUE = kept) or a
 #'   reference mask (GRanges / .rds path; kept_bins()): pixels with a dropped bin score 0
 compmaps = function(map_exp, map_theory, theta=2, ifsum=F, if.diag=F, ifscale=F, mask=NULL,
@@ -473,82 +457,6 @@ make_noisydat = function(map_in, nsamp=1, theta=2){
 	out.dats = split(multimap, by='map.ids')
 	#out.gms = lapply(out.dats,function(i){gM(gr=map_in$gr,dat=i)})
 	return(out.dats)
-}
-
-group_klcomp = function(gw1, gw2=NULL, target_region = NULL, hic_resolution = NULL, depth=10,
-	mc.cores=1){
-	if (is.null(target_region)){ft = gw1[[1]]$footprint
-	}else{ft = target_region}
-	symm=F
-	if (is.null(gw2)){
-		gw2=gw1
-		symm=T
-	} #compare among selves
-	if (is.null(hic_resolution)){
-		w = sum(width(ft))
-		#about 100 bins across the footprint,rounded off to the nearest kb
-		hic_resolution = 1e3*round(w/1e5)
-	}
-	comppairs = CJ(i=seq_along(gw1), j=seq_along(gw2))
-	if (symm){comppairs = comppairs[j>i]}
-	## Each pair's KL is hic_kl(gw1[[i]], gw2[[j]], target_region, pix.size = hic_resolution,
-	## depth, theta = 2): both walks simulated on target_region (or, if NULL, on the footprint
-	## of gw1[[i]]'s graph), then compmaps(KL). Simulate every (walk, target) once and reuse the
-	## maps.
-	same_hash = vapply(seq_len(nrow(comppairs)),
-		function(x){gw1[[comppairs$i[x]]]$hash==gw2[[comppairs$j[x]]]$hash}, logical(1))
-	todo = which(!same_hash)
-	has_graph = all(vapply(c(gw1[unique(comppairs$i[todo])], gw2[unique(comppairs$j[todo])]),
-		function(g){!is.null(g$graph)}, logical(1)))
-	if (!length(todo) || !has_graph){
-		kldiv = mclapply(1:nrow(comppairs), function(x){
-			i = comppairs[x]$i
-			j = comppairs[x]$j
-			if (gw1[[i]]$hash==gw2[[j]]$hash){return(0)}
-			hic_kl(gw1[[i]], gw2[[j]], target_region = target_region,
-				pix.size=hic_resolution, depth=depth, theta=2)
-		}, mc.cores=mc.cores)
-		comppairs$kldiv = unlist(kldiv)
-		return(comppairs)
-	}
-	## target of each pair, as an index into a list of distinct targets
-	if (is.null(target_region)){
-		targets = list()
-		tix = integer(nrow(comppairs))
-		for (x in todo){
-			fp = gw1[[comppairs$i[x]]]$graph$footprint
-			k = Position(function(t){identical(t, fp)}, targets)
-			if (is.na(k)){
-				targets[[length(targets)+1]] = fp
-				k = length(targets)
-			}
-			tix[x] = k
-		}
-	}else{
-		targets = list(target_region)
-		tix = rep(1L, nrow(comppairs))
-	}
-	## the simulations needed: (set, walk index, target); in the symmetric case both sides are
-	## gw1
-	side2 = if (symm) 'a' else 'b'
-	jobs = unique(rbind(data.table(set='a', w=comppairs$i[todo], t=tix[todo]),
-		data.table(set=side2, w=comppairs$j[todo], t=tix[todo])))
-	jobs[, key:=paste(set, w, t)]
-	sims = mclapply(seq_len(nrow(jobs)), function(k){
-		gw = if (jobs$set[k]=='a') gw1[[jobs$w[k]]] else gw2[[jobs$w[k]]]
-		forward_simulate(gw, target_region = targets[[jobs$t[k]]], pix.size=hic_resolution,
-			depth=depth)
-	}, mc.cores=mc.cores)
-	names(sims) = jobs$key
-	kldiv = mclapply(1:nrow(comppairs), function(x){
-		if (same_hash[x]){return(0)}
-		hic_x = sims[[paste('a', comppairs$i[x], tix[x])]]
-		hic_y = sims[[paste(side2, comppairs$j[x], tix[x])]]
-		compmaps(hic_x, hic_y, theta=2, return_kl=T, area0=hic_resolution^2, ifsum=T,
-			mask=NULL)
-	}, mc.cores=mc.cores)
-	comppairs$kldiv = unlist(kldiv)
-	return(comppairs)
 }
 
 .same_gr_bins = function(gr1, gr2){
