@@ -885,3 +885,48 @@ test_that("read_walk drops reads whose only records have no sequence, keeps a pr
 	expect_equal(unique(rw$e.rs$qname), "r1")
 	expect_equal(unname(get.readL(rw$e.rs)$read.lengths.ls), 100)
 })
+
+## ---- read_walk: a record fetched for two windows is kept once ----
+toy_bam_records = function(recs, dir = tempfile()) {
+	dir.create(dir)
+	sam = file.path(dir, "d.sam")
+	writeLines(c("@HD\tVN:1.6\tSO:coordinate", "@SQ\tSN:1\tLN:3000000",
+		vapply(recs, function(r) paste(r[1], r[2], "1", r[3], 60, r[4], "*", 0, 0,
+			strrep("A", 200), strrep("I", 200), sep = "\t"), "")), sam)
+	Rsamtools::asBam(sam, file.path(dir, "d"), overwrite = TRUE, indexDestination = TRUE)
+}
+
+test_that("read_walk keeps one copy of a record that overlaps two windows, and the read's other record", {
+	## r1: primary on 1:1000001-1000100 (read bases 1-100), supplementary on 1:2000001-2000100
+	## (read bases 101-200); the first two windows both overlap the primary
+	bam = toy_bam_records(list(c("r1", 0, 1000001, "100M100S"), c("r1", 2048, 2000001, "100S100M")))
+	e.gr = GenomicRanges::GRanges("1", IRanges::IRanges(c(999991, 1000061, 1999991),
+		c(1000040, 1000120, 2000200)))
+	## read.bam returns the primary once per window
+	raw = quiet(bamUtils::read.bam(bam, gr = e.gr, stripstrand = FALSE, isPaired = FALSE,
+		pairs.grl = FALSE, ignore.indels = FALSE, tag = c("SA")))
+	expect_equal(sort(raw$flag), c(0, 0, 2048))
+	msgs = testthat::capture_messages(rw <- suppressWarnings(read_walk("p", e.gr,
+		data.table(pair = "p", tumor_bam_ont = bam))))
+	expect_true(any(grepl("dropping 1 duplicate record", msgs)))
+	expect_equal(sort(rw$e.rs$flag), c(0, 2048))
+	seg = gUtils::grl.unlist(rw$e.gw$grl)
+	expect_equal(GenomicRanges::start(seg), c(1000001, 2000001))
+	expect_equal(GenomicRanges::end(seg), c(1000100, 2000100))
+	expect_false(anyDuplicated(as.character(seg)) > 0)
+})
+
+test_that("read_walk keeps a read's primary and supplementary records that share start and cigar", {
+	## same start and cigar, different flag and strand (an inverted copy): two records, not duplicates
+	bam = toy_bam_records(list(c("r2", 0, 1000001, "100M100S"), c("r2", 2064, 1000001, "100M100S")))
+	e.gr = GenomicRanges::GRanges("1", IRanges::IRanges(c(999991, 1000061), c(1000040, 1000120)))
+	msgs = testthat::capture_messages(rw <- suppressWarnings(read_walk("p", e.gr,
+		data.table(pair = "p", tumor_bam_ont = bam))))
+	## each record was fetched for both windows: the copies go, both records stay
+	expect_true(any(grepl("dropping 2 duplicate record", msgs)))
+	expect_equal(sort(rw$e.rs$flag), c(0, 2064))
+	seg = gUtils::grl.unlist(rw$e.gw$grl)
+	expect_equal(as.character(GenomicRanges::strand(seg)), c("+", "-"))
+	expect_equal(GenomicRanges::start(seg), c(1000001, 1000001))
+	expect_equal(GenomicRanges::end(seg), c(1000100, 1000100))
+})

@@ -20,7 +20,8 @@ list with \code{e.rs} (smoothed read GRanges) and \code{e.gw} (read gWalk)
 }
 \description{
 Reads long reads overlapping the event footprint from the tumor ONT bam, smooths their cigars and
-converts them to a simplified gWalk (one walk per read).
+converts them to a simplified gWalk (one walk per read). A record that overlaps two windows of
+the footprint is fetched once per window; the identical copies are dropped, keeping one.
 }
 \author{
 Andrew Ma

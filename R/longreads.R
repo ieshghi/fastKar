@@ -602,7 +602,8 @@ chr_rename <- function(x, style, back = FALSE) {
 #' Read walks for an event
 #'
 #' Reads long reads overlapping the event footprint from the tumor ONT bam, smooths their cigars and
-#' converts them to a simplified gWalk (one walk per read).
+#' converts them to a simplified gWalk (one walk per read). A record that overlaps two windows of
+#' the footprint is fetched once per window; the identical copies are dropped, keeping one.
 #'
 #' @param pr pair id
 #' @param e.gr GRanges footprint to read
@@ -621,6 +622,19 @@ read_walk <- function(pr, e.gr, pairs.dt, pad = 50) {
 	e.r  <- read.bam(bam, gr = q.gr,
 		stripstrand = FALSE, isPaired = FALSE, pairs.grl = FALSE,
 		ignore.indels = FALSE, tag = c("SA"))
+	## read.bam() fetches each window of q.gr on its own, so a record that overlaps two windows
+	## comes back twice (identical copies) and would put its segments twice into the read's walk:
+	## keep one copy. The key is the whole record, not the read name (a read's primary and
+	## supplementary records share the name and are all kept); end() is not in the key because
+	## read.bam's end ignores '='/'X' cigar ops.
+	if (length(e.r)) {
+		dup <- duplicated(data.table(qname = e.r$qname, flag = e.r$flag,
+			seqnames = as.character(GenomicRanges::seqnames(e.r)),
+			start = GenomicRanges::start(e.r),
+			strand = as.character(GenomicRanges::strand(e.r)), cigar = e.r$cigar))
+		message("dropping ", sum(dup), " duplicate record(s) (fetched once per overlapping window)")
+		e.r <- e.r[!dup]
+	}
 	## the reads go back to the graph's naming, so everything downstream sits in graph names
 	if (sty != "none")
 		GenomeInfoDb::seqlevels(e.r) <- chr_rename(GenomeInfoDb::seqlevels(e.r), sty,
