@@ -141,3 +141,15 @@ test_that('kept_bins keeps bins less than half masked', {
 	mk = GenomicRanges::GRanges('chr1', IRanges::IRanges(c(101, 201, 301), c(149, 250, 400)))
 	expect_identical(opt('kept_bins')(gr, mk), c(TRUE, TRUE, FALSE, FALSE))
 })
+
+test_that('liktest_separable: identical maps are a coin flip, distinct deep maps are told apart', {
+	bins = GRanges(1, IRanges(seq(1, by = 1e4, length.out = 20), width = 1e4))
+	pixels = data.table::CJ(i = 1:20, j = 1:20)[i <= j]
+	pixels[, value := 1000 / (1 + j - i)]
+	a = gM(gr = bins, dat = pixels)
+	set.seed(1)
+	for (theta in c(0, 2)) {
+		expect_equal(opt('liktest_separable')(a, a, theta = theta, nsamp = 5), 0.5)
+		expect_equal(opt('liktest_separable')(a, a*5, theta = theta, nsamp = 5), 0)
+	}
+})

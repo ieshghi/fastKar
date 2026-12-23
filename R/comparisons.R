@@ -1,288 +1,121 @@
-## ---------------------------------------------------------------------------------------------
-## Internal helpers for the fast paths below. Every fast path reproduces the reference
-## (merge/setkey based) implementation exactly; the reference code is kept as the fallback for
-## inputs the fast path does not cover (unaligned or duplicated pixels, unusual column types).
-## ---------------------------------------------------------------------------------------------
+# comparisons.R: how well does an expected Hi-C map explain an observed one?
+#
+# A map is a gMatrix: bins ($gr) and a pixel table ($dat) with one row per pair of bins (i, j),
+# i <= j, holding value = contacts. "Observed" is a map of counts (real, or drawn by
+# make_noisydat()); "expected" is the mean of each pixel under a karyotype (forward_simulate()).
+#
+# To score an observed map under an expected one, compmaps():
+#   1. puts both on the observed map's bins (section 2, rebin_matrix());
+#   2. scores every pixel (section 4): minus the log probability of the observed count under a
+#      negative binomial with the expected mean and dispersion theta, times the pixel's area
+#      relative to a typical pixel;
+#   3. gives pixels in masked bins score 0 (section 3) and sums.
+#
+# Sections: 1 pixel tables, 2 changing bins, 3 masked bins, 4 scoring, 5 noisy maps,
+# 6 telling two karyotypes apart
 
-## The pixel table of a gMatrix without the defensive copy that gMatrix$dat makes on every
-## access (8.5 M rows at 4131 tiles). Read-only: callers must never modify the result.
-.gm_rawdat = function(gm){
-	if (inherits(gm, 'R6')){
-		p = tryCatch(gm$.__enclos_env__$private, error = function(e) NULL)
-		if (!is.null(p) && is.data.table(p$pdat)) return(p$pdat)
+## -----------------------------------------------------------------------------
+## 1. Pixel tables
+##
+## The "template" of n bins is the complete pixel table in a fixed order: (1,1), (1,2), .., (1,n),
+## (2,2), .., (n,n), with id = row number and widthprod = width_i * width_j (the pixel's area in
+## bp^2). Two maps on the template of the same bins can be compared row by row. The C++ helpers
+## cmp_*() are in src/comparisons_kernels.cpp.
+## -----------------------------------------------------------------------------
+
+## The pixel table of a gMatrix, without the copy that map$dat makes on every access. Read-only:
+## callers must never modify the result, it is the table inside the map.
+.pixel_table = function(map){
+	if (inherits(map, 'R6')){
+		private = tryCatch(map$.__enclos_env__$private, error = function(e) NULL)
+		if (!is.null(private) && is.data.table(private$pdat)) return(private$pdat)
 	}
-	gm$dat
+	map$dat
 }
 
-## tile widths as make_template_dat() sees them, or NULL if it would not accept the bins
-.tile_widths = function(gr){
-	if (inherits(gr, 'GRanges')) return(as.numeric(width(gr)))
-	if (inherits(gr, 'data.table') && !is.null(gr[['width']]) && is.numeric(gr[['width']]))
-		return(as.numeric(gr[['width']]))
-	NULL
+## Is this pixel table exactly the template of n_bins bins (all pixels, in order)?
+.is_template = function(pixels, n_bins){
+	has_columns = !is.null(pixels[['i']]) && !is.null(pixels[['j']]) && !is.null(pixels[['id']])
+	has_columns && cmp_template_match(pixels[['i']], pixels[['j']], pixels[['id']],
+		as.integer(n_bins))
 }
 
-## TRUE iff d's i, j, id columns are identical() to make_template_dat()'s for n tiles
-.is_template = function(d, n){
-	is.list(d) && !is.null(d[['i']]) && !is.null(d[['j']]) && !is.null(d[['id']]) &&
-		cmp_template_match(d[['i']], d[['j']], d[['id']], as.integer(n))
+## The values of a pixel table in template order; pixels it does not list get 0
+.values_in_template_order = function(pixels, n_bins){
+	i = as.integer(pixels[['i']])
+	j = as.integer(pixels[['j']])
+	row = cmp_pix_index(i, j, as.integer(n_bins))
+	in_template = which(!is.na(row))
+	values = numeric(n_bins * (n_bins + 1) / 2)
+	values[row[in_template]] = as.double(pixels[['value']][in_template])
+	values
 }
 
-## TRUE iff compdats(a, b) would merge a and b row by row after setkey(., 'id'): identical
-## i/j/id columns with strictly increasing (so already id-sorted, unique, non-NA) ids
-.aligned_pair = function(a, b){
-	cols = c('i', 'j', 'id', 'value')
-	all(cols %in% names(a)) && all(cols %in% names(b)) &&
-		identical(a[['i']], b[['i']]) && identical(a[['j']], b[['j']]) &&
-		identical(a[['id']], b[['id']]) &&
-		isFALSE(is.unsorted(a[['id']], strictly = TRUE))
+## -----------------------------------------------------------------------------
+## 2. Changing the bins of a map
+## -----------------------------------------------------------------------------
+
+## Do two GRanges hold the same bins in the same order?
+.same_gr_bins = function(gr1, gr2){
+	length(gr1) == length(gr2) &&
+		identical(as.character(seqnames(gr1)), as.character(seqnames(gr2))) &&
+		identical(start(gr1), start(gr2)) &&
+		identical(end(gr1), end(gr2))
 }
 
-## Per-pixel compdats() values on aligned vectors, exactly as the reference computes them on the
-## merged table: x = observed (value.x), y = expected (value.y), wp = widthprod (vector or scalar).
-## Returns the value vector over the rows kept by if.diag (keep = NULL means all rows).
-.compdats_values = function(x, y, wp, theta, return_kl, area0){
-	if (theta>0){
-		if (return_kl){
-			kldiv = kl_nb(x, y, r=theta, ifsum=F)
-		}else{
-			logprob = dnbinom(round(x), mu = y, size = theta, log=TRUE)
-		}
+## A map on the bins target_gr, with every pixel listed (0 where there are no contacts). A map
+## already on these bins only gets its missing pixels filled in; otherwise its counts are shared
+## out over the new bins (.rebin_counts()).
+rebin_matrix = function(gm, target_gr){
+	n_bins = length(target_gr)
+	pixels = .pixel_table(gm)
+	if (.same_gr_bins(gm$gr, target_gr)){
+		if (.is_template(pixels, n_bins)) return(gm)
 	}else{
-		logprob = dpois(round(x), lambda = y, log=TRUE)
+		pixels = .rebin_counts(gm, target_gr)
 	}
-	if (return_kl){
-		return(wp/area0*kldiv)
-	}
-	logprob[which(y==0)] = 0
-	-logprob*wp/area0
+	template = cmp_template_cols(numeric(n_bins), FALSE)
+	# gM() inspects the text of its dat argument, so the table needs a name
+	filled = data.table(i = template$i, j = template$j,
+		value = .values_in_template_order(pixels, n_bins))
+	gM(gr = target_gr, dat = filled)
 }
 
-## Pixel areas widthprod = width_i * width_j of a pixel table: its widthprod column if it has one,
-## else from the tile widths (indexed by i, j), else area0 (all pixels taken to be the same size)
-.pixel_areas = function(dat, widths, area0){
-	if (!is.null(dat$widthprod)) return(dat[['widthprod']])
-	if (!is.null(widths)) return(as.numeric(widths)[dat[['i']]]*as.numeric(widths)[dat[['j']]])
-	area0
-}
-
-## Fast compdats() core for an aligned pair (see .aligned_pair). Returns the per-pixel values
-## and the row subset (keep = NULL: all rows) that compdats(ifsum = FALSE) would return.
-.compdats_aligned = function(dat_test, dat_true, theta, if.diag, return_kl, area0, widths = NULL){
-	x = dat_test[['value']]
-	y = dat_true[['value']]
-	wp = .pixel_areas(dat_test, widths, area0)
-	keep = NULL
-	if (if.diag==FALSE){
-		keep = which(dat_test[['i']] != dat_test[['j']])
-		x = x[keep]
-		y = y[keep]
-		if (length(wp) > 1) wp = wp[keep]
+## Share a map's counts out over other bins, conserving the total. Contacts are taken to be spread
+## evenly inside a pixel. The target bins cut each source bin into pieces; a piece holds the
+## fraction f = (piece width) / (source bin width) of it. The part of source pixel (i, j) that falls
+## in target pixel (a, b) is then value * f_ia * f_jb, summed over all source pixels. For a diagonal
+## source pixel both orders of the pieces count, so a bin cut into a and b gives 2 f_a f_b to
+## (a, b). A source bin inside one target bin is not cut (f = 1), so going to coarser bins that
+## contain the old ones is an exact sum. Parts of the source outside target_gr are dropped.
+## Returns data.table(i, j, value), i <= j, without the empty pixels.
+.rebin_counts = function(gm, target_gr){
+	source_gr = gm$gr
+	pixels = .pixel_table(gm)
+	overlaps = gr2dt(gr.findoverlaps(source_gr, target_gr))
+	if (!nrow(overlaps) || !nrow(pixels)){
+		return(data.table(i = integer(), j = integer(), value = numeric()))
 	}
-	list(value = .compdats_values(x, y, wp, theta, return_kl, area0), keep = keep)
+	source_width = as.numeric(width(source_gr))
+	pieces = overlaps[, .(source = query.id, target = subject.id,
+		fraction = width / source_width[query.id])]
+	pieces_i = pieces[, .(i = source, target_i = target, fraction_i = fraction)]
+	pieces_j = pieces[, .(j = source, target_j = target, fraction_j = fraction)]
+
+	shared = data.table(i = as.integer(pixels[['i']]), j = as.integer(pixels[['j']]),
+		value = as.double(pixels[['value']]))
+	shared = merge(shared, pieces_i, by = 'i', allow.cartesian = TRUE)
+	shared = merge(shared, pieces_j, by = 'j', allow.cartesian = TRUE)
+	shared[, .(value = sum(value * fraction_i * fraction_j, na.rm = TRUE)),
+		by = .(i = pmin(target_i, target_j), j = pmax(target_i, target_j))]
 }
 
-## can the fast core stand in for the reference merge path?
-.compdats_fast_ok = function(theta, return_kl, area0){
-	is.numeric(area0) && length(area0) == 1 && is.numeric(theta) && length(theta) == 1 &&
-		!is.na(theta) &&
-		## reference errors (no kldiv column) for KL with theta <= 0
-		!(return_kl && !(theta > 0))
-}
-
-## the ifsum = FALSE table of compdats(): value, i, j, id over the kept rows, keyed by id
-.compdats_table = function(dat_test, res){
-	sel = function(v) if (is.null(res$keep)) v else v[res$keep]
-	out = data.table(value = res$value, i = sel(dat_test[['i']]), j = sel(dat_test[['j']]),
-		id = sel(dat_test[['id']]))
-	setattr(out, 'sorted', 'id')
-	out
-}
-
-## Template layout and mean values that make_noisydat() draws from, without the merge.
-## NULL (and no RNG use) when the inputs need the reference path.
-.noisy_prep = function(map_in, nsamp){
-	if (!is.numeric(nsamp) || length(nsamp) != 1 || is.na(nsamp) || nsamp < 1 ||
-		nsamp != round(nsamp))
-		return(NULL)
-	w = .tile_widths(map_in$gr)
-	if (is.null(w) || !length(w)) return(NULL)
-	n = length(w)
-	d = .gm_rawdat(map_in)
-	if (!is.list(d) || !all(c('i', 'j', 'value') %in% names(d))) return(NULL)
-	v = d[['value']]
-	if (!(is.double(v) || is.integer(v) || is.logical(v))) return(NULL)
-	tc = cmp_template_cols(w, TRUE)
-	P = length(tc$i)
-	if (length(v) == P && identical(d[['i']], tc$i) && identical(d[['j']], tc$j)){
-		meanvals = as.double(v)
-	}else{
-		if (!is.integer(d[['i']]) || !is.integer(d[['j']])) return(NULL)
-		## merge would add rows
-		if (anyDuplicated(as.data.table(list(i = d[['i']], j = d[['j']])))) return(NULL)
-		idx = cmp_pix_index(d[['i']], d[['j']], n)
-		ok = which(!is.na(idx))
-		meanvals = rep(NA_real_, P)
-		meanvals[idx[ok]] = as.double(v[ok])
-	}
-	meanvals[is.na(meanvals)] = 0
-	# id materialized (not ALTREP)
-	list(i = tc$i, j = tc$j, widthprod = tc$widthprod, id = seq_len(P) + 0L,
-		meanvals = meanvals, P = P)
-}
-
-## the single vectorized draw of make_noisydat() (same RNG stream)
-.noisy_draw = function(prep, nsamp, theta){
-	meanvals = prep$meanvals
-	if (theta==0){
-		rpois(length(meanvals)*nsamp, rep(meanvals, nsamp))
-	}else {
-		rnbinom(length(meanvals)*nsamp, size=theta, mu=rep(meanvals, nsamp))
-	}
-}
-
-## gM on the template of target_gr with d's values filled in (0 elsewhere): what
-## rebin_matrix's template join + gM() returns. NULL if d needs the reference join.
-.fill_template_gm = function(target_gr, d){
-	if (!is.integer(d[['i']]) || !is.integer(d[['j']])) return(NULL)
-	v = d[['value']]
-	if (!(is.double(v) || is.integer(v) || is.logical(v))) return(NULL)
-	n = length(target_gr)
-	tc = cmp_template_cols(numeric(n), FALSE)
-	idx = cmp_pix_index(d[['i']], d[['j']], as.integer(n))
-	ok = which(!is.na(idx))
-	val = numeric(length(tc$i))
-	val[idx[ok]] = as.double(v[ok])
-	gM(gr=target_gr, dat=data.table(i = tc$i, j = tc$j, value = val))
-}
-
-## ---------------------------------------------------------------------------------------------
-
-# if.diag: score the diagonal pixels (TRUE for long-read maps)
-liktest_separable = function(map_a, map_b, theta=2, nsamp = 20, mc.cores=1, error.thresh = NULL,
-	if.diag=FALSE){
-	## fast path: the samples are only scored against map_a and map_b (compdats with its
-	## defaults, theta = 2 and area0 = 1e8), so draw them as make_noisydat() does and score the
-	## value vectors
-	prep_a = .noisy_prep(map_a, nsamp)
-	prep_b = .noisy_prep(map_b, nsamp)
-	raw_a = .gm_rawdat(map_a)
-	raw_b = .gm_rawdat(map_b)
-	if (!is.null(prep_a) && !is.null(prep_b) && prep_a$P == prep_b$P &&
-		.is_template(raw_a, length(.tile_widths(map_a$gr))) &&
-		.is_template(raw_b, length(.tile_widths(map_a$gr)))){
-		draws_a = .noisy_draw(prep_a, nsamp, theta)
-		draws_b = .noisy_draw(prep_b, nsamp, theta)
-		P = prep_a$P
-		# diagonal pixels left out unless if.diag (default FALSE), as compdats()
-		off = if.diag | raw_a[['i']] != raw_a[['j']]
-		ya = raw_a[['value']][off]
-		yb = raw_b[['value']][off]
-		nll = function(x, y, wp){sum(.compdats_values(x, y, wp, 2, FALSE, 1e8), na.rm=TRUE)}
-		ratios = function(draws, wp){
-			if (length(wp) > 1) wp = wp[off]
-			unlist(mclapply(seq_len(nsamp), function(k){
-				x = draws[((k-1)*P+1):(k*P)][off]
-				-nll(x, ya, wp)+nll(x, yb, wp)
-			}, mc.cores=mc.cores))
-		}
-		a_ratios = ratios(draws_a, prep_a$widthprod)
-		b_ratios = ratios(draws_b, prep_b$widthprod)
-	}else{
-		a_samples = make_noisydat(map_a, nsamp=nsamp, theta=theta)
-		b_samples = make_noisydat(map_b, nsamp=nsamp, theta=theta)
-		#c,maskzeros=Tompmaps is the negative log likelihood
-		loglikratio = function(sample){-compdats(sample, map_a$dat,
-			if.diag=if.diag)+compdats(sample, map_b$dat, if.diag=if.diag)}
-
-		a_ratios = unlist(mclapply(a_samples, loglikratio, mc.cores=mc.cores))
-		b_ratios = unlist(mclapply(b_samples, loglikratio, mc.cores=mc.cores))
-	}
-	error_rate = (sum(a_ratios <= 0) + sum(b_ratios >= 0)) / (2*nsamp)
-	return(error_rate)
-}
-
-#get KL divergence between two sets of negative binomials
-kl_nb <- function(mu1, mu2, r=2, tinyval=1e-10, ifsum=T) {
-	mu1 <- as.numeric(pmax(mu1, tinyval))
-	mu2 <- as.numeric(pmax(mu2, tinyval))
-	stopifnot(length(mu1) == length(mu2))
-	kl <- mu1*log(mu1/mu2) + (r+mu1)*log((r+mu2)/(r+mu1))
-	kl[kl<0] = 0
-	if(ifsum){
-		return(sum(kl))
-	}else{
-		return(kl)
-	}
-}
-
-## mask of compmaps(): a logical per bin of gr (TRUE = kept), or a reference mask (GRanges / .rds
-## path) -> kept_bins()
-.mask_keep = function(mask, gr){
-	if (is.logical(mask)){
-		if (length(mask) != length(gr)) stop('mask: logical mask needs one value per bin')
-		return(mask)
-	}
-	kept_bins(gr, mask)
-}
-
-#' Weighted NB NLL (or KL) of one Hi-C map under another
-#'
-#' Per-pixel NB NLL (or KL) of map_exp under map_theory, both on map_exp's bins, each pixel weighted
-#' by its area width_i * width_j / area0. area0 defaults to the squared median bin width of map_exp,
-#' so on evenly spaced observed bins every weight is 1 (only partial bins differ)
-#'
-#' KL divergence between the Hi-C maps of two karyotypes a and b: simulate both with
-#' forward_simulate() on the same target_region and pix.size, then
-#' compmaps(map_a, map_b, return_kl = TRUE, ifsum = TRUE, area0 = pix.size^2)
-#' @param mask NULL (score every pixel); a logical per bin of map_exp$gr (TRUE = kept) or a
-#'   reference mask (GRanges / .rds path; kept_bins()): pixels with a dropped bin score 0
-compmaps = function(map_exp, map_theory, theta=2, ifsum=F, if.diag=F, ifscale=F, mask=NULL,
-	return_kl=F, area0=NULL, maskzeros=F){
-	if (is.null(area0)){
-		area0 = median(width(map_exp$gr))^2
-	}
-	map_theory = rebin_matrix(map_theory, map_exp$gr)
-	map_exp = rebin_matrix(map_exp, map_exp$gr)
-	widths = width(map_exp$gr)
-	## Fast path: both maps on the same template (the usual case after rebin_matrix). This is
-	## compdats(map_exp$dat, map_theory$dat, ...) on the aligned value vectors, without the two
-	## table copies, the setkey, the all.equal check and the merge.
-	dat_exp = .gm_rawdat(map_exp)
-	dat_theory = .gm_rawdat(map_theory)
-	if (.compdats_fast_ok(theta, return_kl, area0) && .aligned_pair(dat_exp, dat_theory)){
-		res = .compdats_aligned(dat_exp, dat_theory, theta, if.diag, return_kl, area0,
-			widths)
-		value = res$value
-		if (!is.null(mask)){
-			drop = !.mask_keep(mask, map_exp$gr)
-			ii = dat_exp[['i']]
-			jj = dat_exp[['j']]
-			if (!is.null(res$keep)){
-				ii = ii[res$keep]
-				jj = jj[res$keep]
-			}
-			value[drop[ii] | drop[jj]] = 0
-			res$value = value
-		}
-		if (ifsum){
-			return(sum(value))
-		}else{
-			return(gM(gr=map_exp$gr, dat=.compdats_table(dat_exp, res)))
-		}
-	}
-	comp_dat = compdats(map_exp$dat, map_theory$dat, theta, ifsum=FALSE, if.diag=if.diag,
-		return_kl=return_kl, area0=area0, widths=widths)
-	if (!is.null(mask)){
-		drop = !.mask_keep(mask, map_exp$gr)
-		comp_dat[drop[i] | drop[j], value:=0]
-	}
-	if (ifsum){
-		return(sum(comp_dat$value))
-	}else{
-		return(gM(gr=map_exp$gr, dat=comp_dat))
-	}
-}
+## -----------------------------------------------------------------------------
+## 3. Masked bins
+##
+## The reference mask lists regions where Hi-C is unreliable. A bin is kept for scoring if less
+## than half of it is masked.
+## -----------------------------------------------------------------------------
 
 #' Reference build from the chr1 length (hg19 / hg38), NA if neither
 #' @noRd
@@ -321,18 +154,27 @@ compmaps = function(map_exp, map_theory, theta=2, ifsum=F, if.diag=F, ifscale=F,
 #' @export
 kept_bins = function(gr, mask = NULL, build = NULL){
 	mask = .read_mask(mask, build)
-	bgr = GenomicRanges::GRanges(sub('^chr', '', as.character(GenomicRanges::seqnames(gr))),
+	bins = GenomicRanges::GRanges(sub('^chr', '', as.character(GenomicRanges::seqnames(gr))),
 		IRanges::ranges(gr))
-	o = GenomicRanges::findOverlaps(bgr, mask)
-	mbp = numeric(length(bgr))
-	if (length(o)){
-		w = tapply(
-			BiocGenerics::width(GenomicRanges::pintersect(
-				bgr[S4Vectors::queryHits(o)], mask[S4Vectors::subjectHits(o)])),
-			S4Vectors::queryHits(o), sum)
-		mbp[as.integer(names(w))] = as.numeric(w)
+	hits = GenomicRanges::findOverlaps(bins, mask)
+	masked_bp = numeric(length(bins))
+	if (length(hits)){
+		bin = S4Vectors::queryHits(hits)
+		overlap = GenomicRanges::pintersect(bins[bin], mask[S4Vectors::subjectHits(hits)])
+		bp_per_bin = tapply(BiocGenerics::width(overlap), bin, sum)
+		masked_bp[as.integer(names(bp_per_bin))] = as.numeric(bp_per_bin)
 	}
-	mbp < BiocGenerics::width(bgr)/2
+	masked_bp < BiocGenerics::width(bins)/2
+}
+
+## The mask argument of compmaps() as a logical per bin (TRUE = kept): already that, or a
+## reference mask (GRanges / .rds path) for kept_bins()
+.mask_keep = function(mask, gr){
+	if (is.logical(mask)){
+		if (length(mask) != length(gr)) stop('mask: logical mask needs one value per bin')
+		return(mask)
+	}
+	kept_bins(gr, mask)
 }
 
 #' Kept bins for scoring against a graph: mask FALSE = all; NULL = shipped mask of the graph's build
@@ -360,163 +202,174 @@ kept_bins = function(gr, mask = NULL, build = NULL){
 	.build_from_chr1(sl[match('1', sub('^chr', '', names(sl)))])
 }
 
-#returns negative log likelihood of test data given true data, each pixel weighted by
-#widthprod/area0 widthprod: dat_test's column if present, else widths[i]*widths[j] (widths = tile
-#widths of the map's gr, needed for gMatrix $dat tables, which carry no widthprod), else area0 (all
-#pixels weighted 1)
+## -----------------------------------------------------------------------------
+## 4. Scoring an observed map under an expected one
+## -----------------------------------------------------------------------------
+
+#' KL divergence between negative binomials with means mu1 and mu2 and the same dispersion r
+#'
+#' For each pair, the expected log-likelihood ratio when the counts come from the first:
+#'   KL = mu1 log(mu1 / mu2) + (r + mu1) log((r + mu2) / (r + mu1)).
+#' Means below tinyval are raised to it (log 0); tiny negative results from rounding become 0.
+#' @noRd
+kl_nb = function(mu1, mu2, r=2, tinyval=1e-10, ifsum=T){
+	mu1 = as.numeric(pmax(mu1, tinyval))
+	mu2 = as.numeric(pmax(mu2, tinyval))
+	stopifnot(length(mu1) == length(mu2))
+	kl = mu1*log(mu1/mu2) + (r + mu1)*log((r + mu2)/(r + mu1))
+	kl[kl < 0] = 0
+	if (ifsum) sum(kl) else kl
+}
+
+## Area of each pixel (bp^2): the table's widthprod column if it has one; else width_i * width_j
+## from the bin widths; else area0 for all (every pixel then has weight 1)
+.pixel_areas = function(pixels, widths, area0){
+	if (!is.null(pixels[['widthprod']])) return(pixels[['widthprod']])
+	if (is.null(widths)) return(area0)
+	widths = as.numeric(widths)
+	widths[pixels[['i']]] * widths[pixels[['j']]]
+}
+
+## Score of every pixel of the table observed under the table expected; both must list the same
+## pixels in the same order. Returns data.table(value = score, i, j, id), without the diagonal
+## pixels (i = j) unless if.diag.
+##
+## return_kl = FALSE: score = -log P(observed count | expected mean), negative binomial with
+## variance mean + mean^2 / theta, or Poisson if theta = 0. The count is rounded, since rebinned
+## counts can be fractions. A pixel with expected mean 0 scores 0, even if contacts were observed.
+## return_kl = TRUE: score = KL divergence from observed to expected, both taken as means (kl_nb()).
+##
+## Each score is multiplied by (pixel area) / area0, so that a small partial pixel at the edge of a
+## region does not count as much as a full one.
+.score_pixels = function(observed, expected, theta, if.diag, return_kl, area0, widths=NULL){
+	count = observed[['value']]
+	mean = expected[['value']]
+	area = .pixel_areas(observed, widths, area0)
+	pixels = observed[, .(i, j, id)]
+	if (!if.diag){
+		off_diagonal = which(pixels$i != pixels$j)
+		count = count[off_diagonal]
+		mean = mean[off_diagonal]
+		if (length(area) > 1) area = area[off_diagonal]
+		pixels = pixels[off_diagonal]
+	}
+	if (return_kl){
+		if (!(theta > 0)) stop('the KL divergence needs theta > 0')
+		score = kl_nb(count, mean, r = theta, ifsum = FALSE)
+	}else{
+		if (theta > 0)
+			log_prob = dnbinom(round(count), mu = mean, size = theta, log = TRUE)
+		else
+			log_prob = dpois(round(count), lambda = mean, log = TRUE)
+		log_prob[which(mean == 0)] = 0
+		score = -log_prob
+	}
+	data.table(value = score*area/area0, i = pixels$i, j = pixels$j, id = pixels$id)
+}
+
+## NLL (or KL, return_kl = TRUE) of the pixel table dat_test (observed) under dat_true (expected):
+## the sum, or with ifsum = FALSE the table of pixel scores (.score_pixels()). The tables must list
+## the same pixels, in any order. The area of a pixel comes from dat_test's widthprod column, else
+## from widths (bin widths; the $dat of a gMatrix has no widthprod), else all pixels count the same.
 compdats = function(dat_test, dat_true, theta=2, ifsum=TRUE, if.diag=FALSE, return_kl=F, area0=1e8,
 	widths=NULL){
-	setkey(dat_test, 'id')
-	setkey(dat_true, 'id')
-	## fast path: same template on both sides (identical i/j/id after the sort), so the merge
-	## below is a row-by-row pairing and the all.equal() check passes
-	if (.compdats_fast_ok(theta, return_kl, area0) && .aligned_pair(dat_test, dat_true)){
-		res = .compdats_aligned(dat_test, dat_true, theta, if.diag, return_kl, area0,
-			widths)
-		if (ifsum==TRUE){
-			return(sum(res$value, na.rm=TRUE))
-		}else{
-			return(.compdats_table(dat_test, res))
-		}
-	}
-	if (is.null(dat_test$widthprod)){
-		dat_test$widthprod = .pixel_areas(dat_test, widths, area0)
-	}
-	if (all.equal(dat_test[, .(i, j, id)], dat_true[, .(i, j, id)])!=T){
-		stop('Equalize gMatrices before comparing data')}
-	combdat = merge.data.table(dat_test[, .(i, j, id, widthprod, value)],
-		dat_true[, .(id, value)], by=c('id'))
-	if(if.diag==FALSE){
-		combdat = combdat[i!=j]
-	}
-	if (theta>0){
-		if (return_kl){
-			combdat[, kldiv:=kl_nb(value.x, value.y, r=theta, ifsum=F)]
-		}else{
-			combdat[,
-				logprob:=dnbinom(round(value.x), mu = value.y, size = theta,
-					log=TRUE)]
-		}
-	}else{
-		combdat[, logprob:=dpois(round(value.x), lambda = value.y, log=TRUE)]
-	}
-	combdat[value.y==0, logprob:=0]
-	if (return_kl){
-		combdat[, value:=widthprod/area0*kldiv]
-	}else{
-		combdat[, value:=-logprob*widthprod/area0]
-	}
-	if (ifsum==TRUE){
-		return(sum(combdat$value, na.rm=TRUE))
-	}else{
-		return(combdat[, .(value, i, j, id)])
-	}
+	if (is.unsorted(dat_test$id)) dat_test = dat_test[order(id)]
+	if (is.unsorted(dat_true$id)) dat_true = dat_true[order(id)]
+	same_pixels = nrow(dat_test) == nrow(dat_true) && all(dat_test$i == dat_true$i) &&
+		all(dat_test$j == dat_true$j) && all(dat_test$id == dat_true$id)
+	if (!same_pixels) stop('Equalize gMatrices before comparing data')
+	scores = .score_pixels(dat_test, dat_true, theta, if.diag, return_kl, area0, widths)
+	if (ifsum) sum(scores$value, na.rm = TRUE) else scores
 }
 
-make_noisymap <- function(map_in, nsamp=1, theta=2, mc.cores=1){
-	dats = make_noisydat(map_in, nsamp, theta)
-	out.maps = mclapply(dats, function(i){gM(gr=map_in$gr, dat=i)}, mc.cores=mc.cores)
-	return(out.maps)
+#' Weighted NB NLL (or KL) of one Hi-C map under another
+#'
+#' Per-pixel NB NLL (or KL) of map_exp under map_theory, both on map_exp's bins, each pixel weighted
+#' by its area width_i * width_j / area0. area0 defaults to the squared median bin width of map_exp,
+#' so on evenly spaced observed bins every weight is 1 (only partial bins differ)
+#'
+#' KL divergence between the Hi-C maps of two karyotypes a and b: simulate both with
+#' forward_simulate() on the same target_region and pix.size, then
+#' compmaps(map_a, map_b, return_kl = TRUE, ifsum = TRUE, area0 = pix.size^2)
+#' @param mask NULL (score every pixel); a logical per bin of map_exp$gr (TRUE = kept) or a
+#'   reference mask (GRanges / .rds path; kept_bins()): pixels with a dropped bin score 0
+compmaps = function(map_exp, map_theory, theta=2, ifsum=F, if.diag=F, mask=NULL,
+	return_kl=F, area0=NULL){
+	bins = map_exp$gr
+	if (is.null(area0)) area0 = median(width(bins))^2
+	observed = .pixel_table(rebin_matrix(map_exp, bins))
+	expected = .pixel_table(rebin_matrix(map_theory, bins))
+	# rebin_matrix() lists every pixel in template order, so the rows of the two tables match
+	scores = .score_pixels(observed, expected, theta, if.diag, return_kl, area0, width(bins))
+	if (!is.null(mask)){
+		dropped = !.mask_keep(mask, bins)
+		scores[dropped[i] | dropped[j], value := 0]
+	}
+	if (ifsum) sum(scores$value) else gM(gr = bins, dat = scores)
 }
 
-#samples from negative binomial distribution, unless theta=0 then uses poisson
+## -----------------------------------------------------------------------------
+## 5. Noisy maps drawn from an expected one
+## -----------------------------------------------------------------------------
+
+## nsamp maps of random counts around the expected map map_in, as gMatrix objects
+make_noisymap = function(map_in, nsamp=1, theta=2, mc.cores=1){
+	samples = make_noisydat(map_in, nsamp, theta)
+	mclapply(samples, function(pixels) gM(gr = map_in$gr, dat = pixels), mc.cores = mc.cores)
+}
+
+## The same as a list of pixel tables (i, j, widthprod, id, value, map.ids = sample number). Each
+## pixel's count is drawn independently from a negative binomial with the expected mean and
+## dispersion theta, or from a Poisson if theta = 0.
 make_noisydat = function(map_in, nsamp=1, theta=2){
-	prep = .noisy_prep(map_in, nsamp)
-	if (is.null(prep)){return(.make_noisydat_ref(map_in, nsamp, theta))}
-	## same single vectorized draw as the reference, then one table per sample sliced out of it
-	## (instead of rbind-ing nsamp copies of the template and split()-ing them again)
-	newval = .noisy_draw(prep, nsamp, theta)
-	P = prep$P
-	out.dats = lapply(seq_len(nsamp), function(k){
-		#each table owns its columns (one copy each, no data.table() copies)
-		fresh = function(v){if (k==1) v else copy(v)}
-		setDT(list(i=fresh(prep$i), j=fresh(prep$j), widthprod=fresh(prep$widthprod),
-			id=fresh(prep$id),
-			value=newval[((k-1)*P+1):(k*P)], map.ids=rep(k, P)))
+	bins = map_in$gr
+	widths = as.numeric(if (inherits(bins, 'GRanges')) width(bins) else bins$width)
+	template = cmp_template_cols(widths, TRUE)
+	n_pixels = length(template$i)
+	expected = .values_in_template_order(.pixel_table(map_in), length(widths))
+	expected[is.na(expected)] = 0
+
+	# all samples in one draw: counts of sample 1, then of sample 2, ..
+	means = rep(expected, nsamp)
+	if (theta == 0)
+		counts = rpois(length(means), means)
+	else
+		counts = rnbinom(length(means), size = theta, mu = means)
+
+	samples = lapply(seq_len(nsamp), function(sample){
+		first = (sample - 1)*n_pixels
+		data.table(i = template$i, j = template$j, widthprod = template$widthprod,
+			id = seq_len(n_pixels), value = counts[first + seq_len(n_pixels)],
+			map.ids = rep(sample, n_pixels))
 	})
-	names(out.dats) = as.character(seq_len(nsamp))
-	return(out.dats)
+	names(samples) = as.character(seq_len(nsamp))
+	samples
 }
 
-## reference make_noisydat(), for inputs the fast path does not take
-.make_noisydat_ref = function(map_in, nsamp=1, theta=2){
-	mapdat = map_in$dat
-	template = make_template_dat(map_in$gr)
-	mapdat = merge.data.table(template[, .(i, j, widthprod, id)], mapdat[, .(i, j, value)],
-		all.x=TRUE, by=c('i', 'j'))
-	meanvals = mapdat$value
-	meanvals[is.na(meanvals)] = 0
-	if (theta==0){
-		newval = rpois(length(meanvals)*nsamp, rep(meanvals, nsamp))
-	}else {
-		newval = rnbinom(length(meanvals)*nsamp, size=theta, mu=rep(meanvals, nsamp))
+## -----------------------------------------------------------------------------
+## 6. Telling two karyotypes apart
+## -----------------------------------------------------------------------------
+
+## How often is a noisy map assigned to the wrong one of two expected maps? Draws nsamp noisy maps
+## from map_a and nsamp from map_b, and computes for each the log-likelihood ratio
+##   log P(sample | map_a) - log P(sample | map_b),
+## which should be positive for samples of a and negative for samples of b. Returns the fraction of
+## the 2 nsamp samples with the wrong sign. A ratio of 0 is a coin flip and counts as half an error,
+## so two identical maps give 0.5. theta: dispersion of both the draws and the likelihoods (0 =
+## Poisson). if.diag: score the diagonal pixels (TRUE for long-read maps).
+liktest_separable = function(map_a, map_b, theta=2, nsamp = 20, mc.cores=1, if.diag=FALSE){
+	samples_a = make_noisydat(map_a, nsamp = nsamp, theta = theta)
+	samples_b = make_noisydat(map_b, nsamp = nsamp, theta = theta)
+	expected_a = .pixel_table(map_a)
+	expected_b = .pixel_table(map_b)
+	log_ratio = function(sample){
+		nll_a = compdats(sample, expected_a, theta = theta, if.diag = if.diag)
+		nll_b = compdats(sample, expected_b, theta = theta, if.diag = if.diag)
+		nll_b - nll_a
 	}
-	multimap = do.call(rbind, rep(list(mapdat), nsamp))
-	multimap$map.ids = lapply(1:nsamp, function(i){rep(i, nrow(mapdat))}) %>% unlist
-	multimap$value = newval
-	out.dats = split(multimap, by='map.ids')
-	#out.gms = lapply(out.dats,function(i){gM(gr=map_in$gr,dat=i)})
-	return(out.dats)
-}
-
-.same_gr_bins = function(gr1, gr2){
-	length(gr1)==length(gr2) &&
-		identical(as.character(seqnames(gr1)), as.character(seqnames(gr2))) &&
-		identical(start(gr1), start(gr2)) &&
-		identical(end(gr1), end(gr2))
-}
-
-rebin_matrix = function(gm, target_gr, writezeros=T){
-	## Fast path: if the gMatrix is already defined on the requested bins, avoid
-	## the relatively expensive disjoin()/agg() calls.  Still fill missing pixels
-	## with explicit zeroes when needed so compdats() sees identical templates.
-	## The pixel table is read in place (gm$dat copies it on every access) and checked
-	## against the template layout without building make_template_dat().
-	if (.same_gr_bins(gm$gr, target_gr)){
-		d = .gm_rawdat(gm)
-		if (.is_template(d, length(target_gr))){
-			return(gm)
-		}
-		if (all(c('i', 'j', 'value') %in% names(d)) &&
-			!anyDuplicated(as.data.table(list(i=d[['i']], j=d[['j']])))){
-			out = .fill_template_gm(target_gr, d)
-			if (!is.null(out)){return(out)}
-			outdt = make_template_dat(target_gr)
-			setkey(outdt, i, j)
-			outdt[gm$dat, on = .(i, j), value := i.value]
-			return(gM(gr=target_gr, dat=outdt))
-		}
-	}
-	## Different bins: split counts by overlap (not gm$disjoin()$agg(), which copies each
-	## pixel's full value to every piece it is cut into and then sums the pieces, inflating the
-	## map)
-	d2 = .rebin_counts(gm, target_gr)
-	out = .fill_template_gm(target_gr, d2)
-	if (!is.null(out)){return(out)}
-	outdt = make_template_dat(target_gr)
-	setkey(outdt, i, j)
-	outdt[d2, on = .(i, j), value := i.value]
-	return(gM(gr=target_gr, dat=outdt))
-}
-
-## Count-conserving rebin of gm's upper-triangle pixels onto target_gr. Each source bin is cut by
-## the target bins, with f = overlap width / source bin width per piece, and a source pixel's value
-## goes to the target pixels of its pieces in proportion to f_i * f_j (counts assumed uniform within
-## a pixel). Ordered piece pairs are summed, so a split diagonal pixel gives 2 f_a f_b to its (a,b)
-## target pixel. Source bins nested in target bins are not cut: coarsening onto them is an exact
-## sum. Parts of the source outside target_gr are dropped. Returns data.table(i, j, value) with i <=
-## j.
-.rebin_counts = function(gm, target_gr){
-	src = gm$gr
-	d = .gm_rawdat(gm)
-	ov = gr2dt(gr.findoverlaps(src, target_gr))
-	if (!nrow(ov) || !nrow(d)){
-		return(data.table(i=integer(), j=integer(), value=numeric()))
-	}
-	ov = ov[, .(s=query.id, t=subject.id, f=width/as.numeric(width(src))[query.id])]
-	pix = data.table(i=as.integer(d[['i']]), j=as.integer(d[['j']]),
-		value=as.double(d[['value']]))
-	pix = merge(pix, ov[, .(i=s, ti=t, fi=f)], by='i', allow.cartesian=TRUE)
-	pix = merge(pix, ov[, .(j=s, tj=t, fj=f)], by='j', allow.cartesian=TRUE)
-	pix[, .(value=sum(value*fi*fj, na.rm=TRUE)), by=.(i=pmin(ti, tj), j=pmax(ti, tj))]
+	ratios_a = unlist(mclapply(samples_a, log_ratio, mc.cores = mc.cores))
+	ratios_b = unlist(mclapply(samples_b, log_ratio, mc.cores = mc.cores))
+	n_wrong = sum(ratios_a < 0) + sum(ratios_b > 0)
+	n_tied = sum(ratios_a == 0) + sum(ratios_b == 0)
+	(n_wrong + n_tied/2) / (2*nsamp)
 }
