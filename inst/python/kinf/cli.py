@@ -195,7 +195,7 @@ def run_amplicon(a, g, hic, folder, log):
 	(scores.focus_weights). Search: independent chains at T = 1 for --steps steps.
 	Outputs (OUT):
 	  cold.tsv          every chain and step: step, chain, T (1), E, nll, tile_circ (circular
-	                    fraction of the amplicon bin), ecdna_frac (acentric circular fraction:
+	                    fraction of the amplicon bin), ecdna_frac (the same for
 	                    circles without a centromere-flank node)
 	  all.tsv           the same, every 50th step
 	  nll.npy, circular_fraction.npy, acentric_fraction.npy
@@ -243,7 +243,7 @@ def run_amplicon(a, g, hic, folder, log):
 	gene = np.loadtxt(folder + '/gene_nodes.txt', dtype=int, ndmin=1)
 	cen = pd.read_csv(folder + '/centromere_nodes.tsv', sep='\t', dtype={'chr': str})
 	terms = [loss, sc.circular_fraction(g, hic, ab),
-		sc.acentric_fraction(g, hic, ab, cen.node.values)]
+		sc.circular_fraction(g, hic, ab, excluded_nodes=cen.node.values)]
 	cols = ['nll', 'tile_circ', 'ecdna_frac']
 	cen = {c: x.node.values for c, x in cen.groupby('chr', sort=False)}
 	terms += sc.centromere_links(g, gene, cen)

@@ -194,127 +194,159 @@ def amplicon_nb(g, hic, amplicon, cov, theta, info=False):
 		mean=jax.jit(lambda kar: mean(cis_init(kar), kar)))
 
 def quiet_theta(X, v_rows, v_cols):
-	"""maximum-likelihood NB theta of the counts X (rows x quiet bins) around the mean
-	level_row v_row v_col, one free level per row"""
+	"""the negative binomial dispersion theta, by maximum likelihood, from bins where no
+	integration is expected (quiet bins).
+
+	X: counts, amplicon bins (rows) x quiet bins (columns); v_rows, v_cols: their coverages.
+	Model:
+	    X[r, c] ~ NB(mean = level_r v_r v_c, theta)
+	with one free level per row, since the amount of background differs between amplicon bins.
+
+	For each theta tried, the best levels solve, with mean m = level_r v_r v_c,
+	    level_r = sum_c w X / sum_c w v_r v_c,   w = 1 / (1 + m / theta)
+	which is iterated because w depends on the level: 50 rounds, starting from w = 1. theta
+	itself is found by a bounded search on log(theta) between -2 and 8 (theta 0.14 to 2981)."""
 	from scipy.optimize import minimize_scalar
 	from scipy.special import gammaln
-	e = np.asarray(v_rows, float)[:, None] * np.asarray(v_cols, float)[None, :]
+	if np.any(X.sum(1) == 0):
+		empty = np.sum(X.sum(1) == 0)
+		raise ValueError(f'quiet_theta: {empty} of {len(X)} amplicon bins '
+		raise ValueError(f'quiet_theta: {empty} of {len(X)} amplicon bins have no '
+	exposure = np.asarray(v_rows, float)[:, None] * np.asarray(v_cols, float)[None, :]
 	def nll(log_theta):
-		th = np.exp(log_theta)
-		m = e * (X.sum(1) / e.sum(1))[:, None]
+		theta = np.exp(log_theta)
+		mean = exposure * (X.sum(1) / exposure.sum(1))[:, None]
 		for _ in range(50):
-			w = 1 / (1 + m / th)
-			m = e * ((w * X).sum(1) / (w * e).sum(1))[:, None]
-		ll = (gammaln(X + th) - gammaln(th) - gammaln(X + 1) + th * np.log(th / (th + m))
-			+ X * np.log(m / (th + m)))
-		return -ll.sum()
+			w = 1 / (1 + mean / theta)
+			level = (w * X).sum(1) / (w * exposure).sum(1)
+			mean = exposure * level[:, None]
+		log_p = (gammaln(X + theta) - gammaln(theta) - gammaln(X + 1)
+			+ theta * np.log(theta / (theta + mean))
+			+ X * np.log(mean / (theta + mean)))
+		return -log_p.sum()
 	return float(np.exp(minimize_scalar(nll, bounds=(-2, 8), method='bounded').x))
 
-def circular_fraction(g, hic, amplicon_bin):
-	"""kar -> share of the copy-bp of the amplicon bin a (amplicon_bin) on circular walks
-	(manuscript: circular fraction; tile copies weighted by their bp, tc_w)"""
-	N = 2 * g.nu
-	w = np.zeros(N)
-	q = np.asarray(hic.bin_of_tile)[np.asarray(hic.tc_tile)] == amplicon_bin
-	np.add.at(w, 2 * np.asarray(hic.tc_uid)[q], np.asarray(hic.tc_w)[q])
-	assert w.sum() > 0, 'circular_fraction: no tile copies in the amplicon bin'
-	w = jnp.asarray(w)
-	def f(kar):
-		cyc = jnp.zeros(N).at[kar.wid].max(kar.iscyc.astype(float))
-		per_walk = walk_sum(kar, w)
-		return jnp.sum(per_walk * cyc) / per_walk.sum()
-	return f
+#### topology inference: what is recorded about the sampled karyotypes (no effect on the search)
 
-def acentric_fraction(g, hic, amplicon_bin, centromere_nodes):
-	"""kar -> share of the copy-bp of the amplicon bin a on circular walks that hold no copy of
-	a centromere-flank node (manuscript: predicted ecDNA fraction); circular_fraction() without
-	the circles that carry a centromere. centromere_nodes: node ids of all flank nodes"""
-	N = 2 * g.nu
-	w = np.zeros(N)
-	q = np.asarray(hic.bin_of_tile)[np.asarray(hic.tc_tile)] == amplicon_bin
-	np.add.at(w, 2 * np.asarray(hic.tc_uid)[q], np.asarray(hic.tc_w)[q])
-	assert w.sum() > 0, 'acentric_fraction: no tile copies in the amplicon bin'
-	w = jnp.asarray(w)
-	side = np.asarray(g.side_of_uid)
-	cen = jnp.asarray(2 * np.nonzero((side == 0) &
-		np.isin(g.node_of_uid, centromere_nodes))[0])
+def copies_of(g, nodes):
+	"""the copies of the given nodes (graph node ids), each named by the first end of its left
+	half: kar.wid at these ends says which walk each copy is on"""
+	left_half = np.asarray(g.side_of_uid) == 0
+	return jnp.asarray(2 * np.nonzero(left_half & np.isin(g.node_of_uid, nodes))[0])
+
+def circular_fraction(g, hic, amplicon_bin, excluded_nodes=()):
+	"""kar -> share of the amplicon bin's copy-bp that is on circular walks (manuscript:
+	circular fraction).
+	excluded_nodes: circles that hold a copy of one of these nodes do not count. With the nodes
+	next to the centromeres, this is the share on circles without a centromere (manuscript:
+	predicted ecDNA fraction)."""
+	n_ends = 2 * g.nu
+	# bp of the amplicon bin on every half-node copy, stored at the half's first end
+	in_bin = np.asarray(hic.bin_of_tile)[np.asarray(hic.tc_tile)] == amplicon_bin
+	bp = np.zeros(n_ends)
+	np.add.at(bp, 2 * np.asarray(hic.tc_uid)[in_bin], np.asarray(hic.tc_w)[in_bin])
+	assert bp.sum() > 0, 'circular_fraction: no tile copies in the amplicon bin'
+	bp = jnp.asarray(bp)
+	excluded = copies_of(g, excluded_nodes)
 	def f(kar):
-		cyc = jnp.zeros(N).at[kar.wid].max(kar.iscyc.astype(float))
-		centric = jnp.zeros(N).at[kar.wid[cen]].max(1.0)
-		per_walk = walk_sum(kar, w)
-		return jnp.sum(per_walk * cyc * (1 - centric)) / per_walk.sum()
+		# per walk id: 1 if the walk counts, and its bp of the amplicon bin
+		counts = jnp.zeros(n_ends).at[kar.wid].max(kar.iscyc.astype(float))
+		counts = counts.at[kar.wid[excluded]].set(0.0)
+		walk_bp = walk_sum(kar, bp)
+		return jnp.sum(walk_bp * counts) / walk_bp.sum()
 	return f
 
 def centromere_links(g, gene_nodes, centromeres):
-	"""one term per chromosome: kar -> copies of the gene nodes on a walk that also holds a copy
-	of one of the chromosome's centromere-flank nodes. centromeres: dict chromosome -> node
-	ids"""
-	side = np.asarray(g.side_of_uid)
-	# a node copy = its left half, named by that half's first end
-	ends = lambda nodes: jnp.asarray(2 * np.nonzero((side == 0) &
-		np.isin(g.node_of_uid, nodes))[0])
-	gene = ends(gene_nodes)
-	def term(cen):
-		return lambda kar: jnp.sum(jnp.any(kar.wid[gene][:, None] == kar.wid[cen][None, :],
-			axis=1)).astype(float)
-	return [term(ends(nodes)) for nodes in centromeres.values()]
+	"""per chromosome, a score kar -> number of copies of the gene nodes on a walk that also
+	holds that chromosome's centromere. centromeres: dict chromosome -> ids of the nodes next to
+	its centromere; a walk with a copy of one of them holds the centromere"""
+	gene = copies_of(g, gene_nodes)
+	def links(nodes):
+		centromere = copies_of(g, nodes)
+		def f(kar):
+			same_walk = kar.wid[gene][:, None] == kar.wid[centromere][None, :]
+			return jnp.sum(jnp.any(same_walk, axis=1)).astype(float)
+		return f
+	return [links(nodes) for nodes in centromeres.values()]
 
 def copy_metrics(g, gene_nodes, window=(1e6, 1e8), per_decade=10):
-	"""(counts, mean_g): how the copies of the gene nodes are spread over and along the walks
-	counts: list of terms, one per rank: copies on the walk with the most copies, the second
-	most, ... (0 past the last walk with a copy); as many ranks as copies
-	mean_g: term, the clustering of the copies along the linear walks. For a lag bin,
-	  g = pairs of copies on one walk at that distance / the pairs expected with the n copies of
-	  each walk (length L) placed at random on it, n (n - 1) / L^2 x integral of (L - s) ds
-	with both sums over the linear walks and distances between node midpoints; mean_g = mean of
-	g over the lag bins of window (bp, evenly spaced in log lag; bins without expected pairs
-	left out). 1 = random, more = clustered; nan if no linear walk has two copies"""
-	uid = np.nonzero((np.asarray(g.side_of_uid) == 0) & np.isin(g.node_of_uid, gene_nodes))[0]
-	n = len(uid)
+	"""(counts, mean_g): how the copies of the gene nodes are spread over the walks, and along
+	them.
+
+	counts: one score per rank: the number of copies on the walk with the most copies, on the
+	walk with the second most, ... (0 when there are no more walks with a copy). There are as
+	many ranks as copies.
+
+	mean_g: a score, the clustering of the copies along the linear walks. Take all pairs of
+	copies on the same linear walk, and sort them by their distance into bins evenly spaced in
+	log(distance) (window in bp, per_decade bins per factor 10). For each bin,
+	    g = number of pairs / number expected if the copies were placed at random
+	and mean_g is the mean of g over the bins (without those where no pair is expected).
+	1 = random, more = clustered; nan if no linear walk has two copies.
+	Expected number: n points placed at random on a walk of length L form n (n - 1) / 2 pairs,
+	and a pair is at distance s with density 2 (L - s) / L^2. So the bin from s1 to s2 expects
+	    n (n - 1) / L^2 x integral from s1 to s2 of (L - s) ds
+	pairs on that walk; this is summed over the walks. The position of a copy is the midpoint of
+	its node."""
+	# the second end of the left half is the middle of the node
+	midpoint = copies_of(g, gene_nodes) + 1
+	n = len(midpoint)
 	assert n > 1, 'copy_metrics: fewer than two copies of the gene nodes'
-	gene = jnp.asarray(2 * uid + 1)  # right end of the left half = node midpoint
-	N = 2 * g.nu
+	n_ends = 2 * g.nu
+
 	def ranked_count(rank):
 		def f(kar):
-			per_walk = jnp.zeros(N).at[kar.wid[gene]].add(1.0)
-			# each walk's count once: at its first copy, 0 at the others
-			first = jnp.full(N, n).at[kar.wid[gene]].min(jnp.arange(n))
-			count = jnp.where(first[kar.wid[gene]] == jnp.arange(n),
-				per_walk[kar.wid[gene]], 0.0)
+			walk = kar.wid[midpoint]
+			on_walk = jnp.zeros(n_ends).at[walk].add(1.0)
+			# list each walk once: at its first copy; the other copies get 0
+			first_copy = jnp.full(n_ends, n).at[walk].min(jnp.arange(n))
+			count = jnp.where(first_copy[walk] == jnp.arange(n), on_walk[walk], 0.0)
 			return -jnp.sort(-count)[rank]
 		return f
-	decades = np.log10(window)
-	n_bins = int(round((decades[1] - decades[0]) * per_decade))
-	edges = jnp.asarray(10 ** np.linspace(decades[0], decades[1], n_bins + 1))
-	one, two = (jnp.asarray(q) for q in np.triu_indices(n, 1))
+
+	log_window = np.log10(window)
+	n_bins = int(round((log_window[1] - log_window[0]) * per_decade))
+	edges = jnp.asarray(10 ** np.linspace(log_window[0], log_window[1], n_bins + 1))
+	first, second = (jnp.asarray(index) for index in np.triu_indices(n, 1))  # all pairs
+
 	def mean_g(kar):
-		x, wid, L = kar.coord[gene], kar.wid[gene], kar.L[gene]
-		linear = ~kar.iscyc[gene]
-		pair = (wid[one] == wid[two]) & linear[one]
-		k = jnp.searchsorted(edges, jnp.abs(x[one] - x[two])) - 1
-		inside = pair & (k >= 0) & (k < n_bins)
-		pairs = jnp.zeros(n_bins).at[jnp.clip(k, 0, n_bins - 1)].add(inside.astype(float))
-		others = (wid[:, None] == wid[None, :]).sum(1) - 1
+		position, walk, L = kar.coord[midpoint], kar.wid[midpoint], kar.L[midpoint]
+		linear = ~kar.iscyc[midpoint]
+		# observed pairs per distance bin
+		distance = jnp.abs(position[first] - position[second])
+		k = jnp.searchsorted(edges, distance) - 1
+		counted = (walk[first] == walk[second]) & linear[first] & (k >= 0) & (k < n_bins)
+		pairs = jnp.zeros(n_bins).at[jnp.clip(k, 0, n_bins - 1)].add(counted.astype(float))
+		# expected pairs. Summing over copies instead of walks: each of the n copies of a
+		# walk contributes n - 1 (the others on it), together n (n - 1). The integral of
+		# (L - s) is L s - s^2 / 2, with s at most L
+		others = (walk[:, None] == walk[None, :]).sum(1) - 1
 		s = jnp.minimum(edges[None, :], L[:, None])
-		overlap = jnp.diff(L[:, None] * s - s ** 2 / 2, axis=1)
-		expected = ((linear * others / L ** 2)[:, None] * overlap).sum(0)
-		some = expected > 0
-		ratio = jnp.where(some, pairs / jnp.where(some, expected, 1.0), 0.0)
-		return jnp.where(some.any(), ratio.sum() / jnp.maximum(some.sum(), 1), jnp.nan)
+		integral = jnp.diff(L[:, None] * s - s ** 2 / 2, axis=1)
+		expected = ((linear * others / L ** 2)[:, None] * integral).sum(0)
+		possible = expected > 0
+		g_of_bin = jnp.where(possible, pairs / jnp.where(possible, expected, 1.0), 0.0)
+		mean = g_of_bin.sum() / jnp.maximum(possible.sum(), 1)
+		return jnp.where(possible.any(), mean, jnp.nan)
 	return [ranked_count(rank) for rank in range(n)], mean_g
 
+#### topology inference: where the search proposes its moves
+
 def focus_weights(g, nodes, share):
-	"""node_weights for optimize(): a share of the proposals on the variable nodes in nodes
-	(graph node ids, e.g. the amplicon) or joined to one of them by a junction, the rest uniform
-	over the other variable nodes"""
-	ends = g.node_of_uid[np.asarray(g.ext).reshape(-1, 2)]
-	core = set(int(x) for x in nodes)
-	near = core | {int(y) for x, y in ends if int(x) in core}
-	near |= {int(x) for x, y in ends if int(y) in core}
-	vnode = g.node_of_uid[np.asarray(g.var_a)[np.asarray(g.start)] // 2]
+	"""node_weights for optimize(): how often a move is proposed at each variable node. A share
+	of the proposals goes to the focus nodes, evenly: the given nodes (graph node ids, e.g. the
+	amplicon) and the nodes joined to one of them by a junction. The rest is spread evenly over
+	the other variable nodes."""
+	nodes = np.asarray(nodes)
+	# the two nodes of every junction copy
+	joined = g.node_of_uid[np.asarray(g.ext).reshape(-1, 2)]
+	touches = np.isin(joined, nodes).any(axis=1)
+	focus_nodes = np.union1d(nodes, joined[touches])
+	# node id of every variable node, from the first row of its block in a wiring
+	variable_nodes = g.node_of_uid[np.asarray(g.var_a)[np.asarray(g.start)] // 2]
 	n_moves = np.bincount(g.move_node, minlength=len(g.vnodes))
-	f = np.nonzero(np.isin(vnode, list(near)))[0]
-	f = f[n_moves[f] > 0]
-	w = np.full(len(g.vnodes), (1 - share) / (len(g.vnodes) - len(f)))
-	w[f] = share / len(f)
-	return w
+	focus = np.isin(variable_nodes, focus_nodes) & (n_moves > 0)
+	if focus.all() or not focus.any():
+		raise ValueError(f'focus_weights: {focus.sum()} of {len(focus)} variable nodes are '
+			'focus nodes; the proposals can only be split if there are some of both')
+	return np.where(focus, share / focus.sum(), (1 - share) / (~focus).sum())

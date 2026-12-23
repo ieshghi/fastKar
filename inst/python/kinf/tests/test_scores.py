@@ -87,7 +87,24 @@ for true in (2.0, 20.0):
 	fit = sc.quiet_theta(X, v_rows, v_cols)
 	check(f'quiet_theta: {fit:.3g} for {true:g}', abs(np.log(fit / true)) < 0.1)
 
-# 3. circular and acentric fraction == the walks' copies of the bin's nodes
+def error_of(f):
+	try:
+		f()
+	except ValueError as e:
+		return str(e)
+	return ''
+X[2] = 0
+check('quiet_theta: error if a row has no counts',
+	'1 of 8 amplicon bins' in error_of(lambda: sc.quiet_theta(X, v_rows, v_cols)))
+check('focus_weights: error if no variable node is a focus node',
+	'focus_weights: 0 of' in error_of(lambda: sc.focus_weights(g, [], 0.75)))
+check('focus_weights: error if all variable nodes are focus nodes',
+	'some of both' in error_of(lambda: sc.focus_weights(g, list(node_cn), 0.75)))
+weights = sc.focus_weights(g, [gene], 0.75)
+check('focus_weights: the focus nodes get their share', np.isclose(weights.sum(), 1)
+	and np.isclose(weights[weights == weights[g.vnodes.index(gene)]].sum(), 0.75))
+
+# 3. circular_fraction, without and with excluded nodes == the walks' copies of the bin's nodes
 bin_node_bp = pd.Series(h.tc_w[bin_tc == gene_bin]).groupby(
 	g.node_of_uid[np.asarray(h.tc_uid)[bin_tc == gene_bin]]).sum()
 per_copy = {n: bp / node_cn[n] for n, bp in bin_node_bp.items()}
@@ -106,14 +123,14 @@ check('circular_fraction == walk traversal',
 check('circular_fraction varies over the wirings', len(set(np.round(total, 6))) > 1)
 differs = False
 for flank in node_cn:
-	f = jax.jit(sc.acentric_fraction(g, h, gene_bin, [flank]))
-	acentric = [float(f(pr.kar(g, b))) for b in bs]
-	differs |= not np.allclose(acentric, total)
-	check(f'acentric_fraction == walk traversal, flank node {flank}',
-		np.allclose(acentric, [walk_fraction(*w, {flank}) for w in walks]))
-check('acentric_fraction differs from circular_fraction for some flank node', differs)
-f = sc.acentric_fraction(g, h, gene_bin, [])
-check('acentric_fraction == circular_fraction without flank nodes',
+	f = jax.jit(sc.circular_fraction(g, h, gene_bin, [flank]))
+	without = [float(f(pr.kar(g, b))) for b in bs]
+	differs |= not np.allclose(without, total)
+	check(f'circular_fraction == walk traversal, without circles holding node {flank}',
+		np.allclose(without, [walk_fraction(*w, {flank}) for w in walks]))
+check('circular_fraction changes with some excluded node', differs)
+f = sc.circular_fraction(g, h, gene_bin, [])
+check('circular_fraction: excluding no nodes changes nothing',
 	np.allclose([float(f(pr.kar(g, b))) for b in bs], total))
 
 # 4. copy_metrics == copies per walk and pair distances of the walks
