@@ -14,22 +14,25 @@ call_integrations(fit, alpha = 0.05, min_share = 0.5)
 \item{min_share}{share of the sampled karyotypes that the centromere filter must exceed.}
 }
 \value{
-list(sites = data sites (site, n_bins, p_adj, fit: overlapped by a simulated site),
-predicted = simulated sites, surviving = data sites with a simulated site (data_site,
+list(sites = data sites (site, n_bins, p_adj, fit: overlapped by a predicted site),
+predicted = predicted sites, surviving = data sites with a predicted site (data_site,
 data_p_adj, fit_site, fit_p_adj, cen_share = share of the sampled karyotypes joining the
 gene to the site chromosome's centromere), integration = per chromosome the surviving sites
 passing the centromere filter (centromere, cen_share, sites)).
 }
 \description{
-Data peaks: n_ab ~ NB(mu = level v_b, theta), theta = the run's fitted NB score theta
-(summary.json), level = sum n_ab / sum v_b over the background bins b (bin_table.tsv B: off
-the footprint and off the gene's chromosome) of the amplicon bin's row; candidates = the
-background bins near a junction breakend (near_breakend); one-sided
-p = P(N >= n_ab), Bonferroni over the candidates at alpha;
-adjacent passing bins merged into sites. Simulated peaks: the same test (same level and
-theta) on the best state's predicted counts round(pred_b v_a v_b) (v_a = median n_ab /
-(y_ab v_b) over n_ab > 0). A data site remains in the simulated data if a simulated site
-overlaps it. Centromere filter: in more than min_share of the sampled karyotypes (all
-chains, second half of the run) some walk carries both a copy of the gene and a
-centromere-flank node of the site's chromosome (centromere_links.npy).
+Uses one row of the map: the counts n_ab of the amplicon bin a that holds the gene with the
+background bins b (off the footprint and off the gene's chromosome).
+\enumerate{
+\item Data sites. Without an integration near b, n_ab ~ NB(mean = level v_b, theta), with v_b the
+coverage of b, level = sum n_ab / sum v_b over the background bins, and theta the
+dispersion fitted by the run (summary.json). Candidates are the background bins near a
+junction breakend (near_breakend). One-sided p = P(N >= n_ab), Bonferroni-corrected for
+the number of candidates; adjacent significant bins are merged into sites.
+\item Predicted sites. The same test, with the same level and theta, on the counts predicted by
+the best karyotype. A data site survives if a predicted site overlaps it.
+\item Centromere filter. A surviving site counts as an integration if, in more than min_share of
+the sampled karyotypes (all chains, second half of the run), some walk carries both a copy
+of the gene and the centromere of the site's chromosome (centromere_links.npy).
+}
 }

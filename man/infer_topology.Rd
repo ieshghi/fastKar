@@ -70,24 +70,32 @@ out/wirings.npy.}
 }
 \value{
 list(walks = best gWalk, trace = every chain and step (step, chain, nll,
-circular_fraction, ecdna_frac = acentric circular fraction), contacts = the gene bin's
-contacts per kept bin (chr, start, end, x = n_ab, v =
-v_b, obs = y_ab, pred = predicted y_ab of the best state), summary, bins = bin_table,
-workdir, out); run = FALSE: list(bins, workdir).
+circular_fraction, ecdna_frac = share of the amplicon on circles without a centromere),
+contacts = the amplicon bin's contacts per kept bin (chr, start, end, x = count n_ab, v =
+coverage v_b, obs = n_ab / (v_a v_b), pred = the same predicted by the best state), summary,
+bins = bin_table, workdir, out); run = FALSE: list(bins, workdir).
 }
 \description{
-Searches on the NB score of every amplicon bin a against every kept bin b off the amplicon (the
-gene's chromosome included), raw counts with the coverage correction in the mean:
-n_ab ~ NB(v_a v_b M_ab / (lam cn_a lam cn_b), theta),
-theta fitted once per sample on the bins away from junctions and off the amplicon's
-chromosomes. Amplicon bins: kept bins overlapping a node of footprint with CN >= amplicon_cn.
-Kept: chrs, less than half in the reference mask, coverage > 0 and CN > 0. v_b: contacts of
-the bin's kept 10 kb bins with other kept 10 kb bins (.bin_coverage()). Background bins (for
-call_integrations()): kept bins off footprint and off the gene's chromosome.
+Samples karyotypes by how well they predict the contacts between the amplicon and the rest of
+the genome. For an amplicon bin a and a kept bin b off the amplicon (the gene's chromosome
+included), the observed count n_ab is negative binomial:
+n_ab ~ NB(mean = M_ab (v_a / (lam cn_a)) (v_b / (lam cn_b)), dispersion = theta)
+M_ab   contacts expected from the karyotype
+v_b    coverage of bin b: contacts of its kept 10 kb bins with all other kept 10 kb bins
+cn_b   copy-bp of bin b (bp x copy number)
+lam    coverage per copy-bp, genome-wide; lam cn_b is the coverage the model expects of b
+theta  fitted once per sample, on the bins away from junctions and off the amplicon's
+chromosomes
+So the two factors correct M_ab for bins with more or less coverage than their copy number
+predicts.
 }
 \details{
-The problem is written to workdir (problem/, bin_table.tsv, centromere_nodes.tsv,
-inputs.rds) and reused when workdir already holds one built from the same inputs. The search
-(cli.py --loss amplicon_rows, see its run_amplicon()) is plain MCMC: independent chains at T = 1
-from random wirings; the second half of all chains pooled is the posterior.
+Amplicon bins: kept bins overlapping a node of footprint with CN >= amplicon_cn. Kept bins: on
+chrs, less than half in the reference mask, coverage > 0 and CN > 0. Background bins (for
+call_integrations()): kept bins off footprint and off the gene's chromosome.
+
+The problem is written to workdir (problem/, bin_table.tsv, centromere_nodes.tsv, inputs.rds)
+and reused when workdir already holds one built from the same inputs. The search is plain MCMC:
+independent chains at T = 1 from random wirings; the second half of all chains pooled is the
+posterior.
 }

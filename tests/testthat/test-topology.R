@@ -58,6 +58,8 @@ test_that('call_integrations: background level, breakend candidates, both filter
 	expect_equal(r$sites[site == '2:10-12']$n_bins, 2)
 	expect_setequal(r$predicted$site, c('2:10-12', '4:5-6'))
 	expect_equal(r$sites[fit == TRUE]$site, r$surviving$data_site)
+	# here every predicted peak is at the same place as its data peak
+	expect_equal(r$surviving$fit_site, r$surviving$data_site)
 	expect_equal(r$surviving[data_site == '4:5-6']$cen_share, 0.25)
 	expect_equal(r$integration$centromere, 'chr2')
 	expect_equal(r$integration$sites, '2:10-12')
