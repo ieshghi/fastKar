@@ -4,7 +4,13 @@
 \alias{alignments2gw}
 \title{alignments2gw}
 \usage{
-alignments2gw(alignments, drop = 0, ignore.overlaps = TRUE, verbose = TRUE)
+alignments2gw(
+  alignments,
+  drop = 0,
+  ignore.overlaps = TRUE,
+  verbose = TRUE,
+  join.tol = 50
+)
 }
 \arguments{
 \item{alignments}{GRanges or GRangesList of pooled reads}
@@ -15,13 +21,22 @@ alignments2gw(alignments, drop = 0, ignore.overlaps = TRUE, verbose = TRUE)
 lifting to reference}
 
 \item{verbose}{(default = T)}
+
+\item{join.tol}{(default = 50) bp: with \code{ignore.overlaps = TRUE}, how far the second segment's
+reference start may be from where the first segment puts the shared read bases for the two to
+be joined. Read positions after \code{\link[=smooth.cigar]{smooth.cigar()}} are off by (small deletions - small
+insertions), so the two rarely agree exactly; a negative value joins nothing.}
 }
 \value{
 gWalk object with nodes and edges lifted to reference coordinates
 }
 \description{
 taken from alignments2gg, spits out intermediate gWalk object w/ nodes + edges lifted to ref
-coords
+coords. With \code{ignore.overlaps = TRUE}, two segments that follow each other in a read, on the same
+chromosome and strand, whose read ranges overlap and that put the shared read bases on the same
+reference bases (within \code{join.tol} bp) are joined into one segment, so that overlapping
+alignment records along one stretch do not step back; other overlaps (junctions, fold-backs)
+stay as they are.
 }
 \author{
 Marcin Imielinski, Joe DeRose, Xiaotong Yao, Andrew Ma

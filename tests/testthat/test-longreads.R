@@ -83,6 +83,69 @@ test_that("smooth.cigar keeps reference coordinates through alignments2gw (toy c
 	expect_identical(BiocGenerics::end(g), c(1044L, 1144L))
 })
 
+## ---- alignments2gw: joining records that put the same read bases on the same reference ----
+## records of one read "r" (cigars in BAM orientation, as read.bam gives them)
+toy_recs = function(...) {
+	r = list(...)
+	g = GenomicRanges::GRanges(vapply(r, `[[`, "", "chr"),
+		IRanges::IRanges(vapply(r, function(x) as.integer(x$start), 1L),
+			width = GenomicAlignments::cigarWidthAlongReferenceSpace(vapply(r, `[[`, "", "cigar"))),
+		strand = vapply(r, `[[`, "", "strand"))
+	g$qname = "r"
+	g$cigar = vapply(r, `[[`, "", "cigar")
+	g$flag = c(0L, rep(2048L, length(r) - 1))
+	g
+}
+rec = function(chr, start, cigar, strand) list(chr = chr, start = start, cigar = cigar,
+	strand = strand)
+segs = function(x, ...) gUtils::grl.unlist(quiet(alignments2gw(x, verbose = FALSE, ...))$grl)
+span_of = function(g) paste0(as.character(GenomicRanges::seqnames(g)), ":", GenomicRanges::start(g),
+	"-", GenomicRanges::end(g), as.character(GenomicRanges::strand(g)))
+
+test_that("alignments2gw joins a '+' staircase (same read bases on the same reference bases)", {
+	## A: read 1-1000 on 1:10001-11000; B: read 801-2000 on 1:10801-12000, i.e. read bases 801-1000
+	## on 1:10801-11000 in both records
+	x = toy_recs(rec("1", 10001, "1000M1000S", "+"), rec("1", 10801, "800S1200M", "+"))
+	expect_equal(span_of(segs(x)), "1:10001-12000+")
+	## a few bp off (smoothing shifts read positions) still joins; a negative join.tol joins nothing
+	x2 = toy_recs(rec("1", 10001, "1000M1000S", "+"), rec("1", 10806, "800S1200M", "+"))
+	expect_equal(span_of(segs(x2)), "1:10001-12005+")
+	expect_equal(span_of(segs(x, join.tol = -1)), c("1:10001-11000+", "1:10801-12000+"))
+	## ignore.overlaps = FALSE is unchanged by join.tol
+	expect_equal(span_of(segs(x, ignore.overlaps = FALSE)),
+		span_of(segs(x, ignore.overlaps = FALSE, join.tol = -1)))
+})
+
+test_that("alignments2gw joins a '-' staircase", {
+	## read orientation: A puts read 1-1000 on 1:21000 down to 1:20001, so read base 801 on 20200;
+	## B puts read 801-2000 on 1:20200 down to 1:19001
+	x = toy_recs(rec("1", 20001, "1000S1000M", "-"), rec("1", 19001, "1200M800S", "-"))
+	expect_equal(span_of(segs(x)), "1:19001-21000-")
+})
+
+test_that("alignments2gw joins a 3-record staircase into one segment", {
+	x = toy_recs(rec("1", 70001, "1000M2000S", "+"), rec("1", 70801, "800S1000M1200S", "+"),
+		rec("1", 71601, "1600S1400M", "+"))
+	expect_equal(span_of(segs(x)), "1:70001-73000+")
+})
+
+test_that("alignments2gw keeps junction overlaps: other locus, fold-back, tandem duplication", {
+	## other locus, 10 bp of homology: read 991-1000 in both records, on different reference bases
+	x = toy_recs(rec("1", 30001, "1000M1000S", "+"), rec("1", 50001, "990S1010M", "+"))
+	expect_equal(span_of(segs(x)), c("1:30001-31000+", "1:50001-51010+"))
+	x = toy_recs(rec("1", 30001, "1000M1000S", "+"), rec("2", 50001, "990S1010M", "+"))
+	expect_equal(span_of(segs(x)), c("1:30001-31000+", "2:50001-51010+"))
+	## fold-back: B goes back over A's last 20 bp on the other strand
+	x = toy_recs(rec("1", 40001, "1000M1000S", "+"), rec("1", 39981, "1020M980S", "-"))
+	expect_equal(span_of(segs(x)), c("1:40001-41000+", "1:39981-41000-"))
+	## tandem duplication junction without read overlap: B steps back 500 bp on the reference
+	x = toy_recs(rec("1", 60001, "1000M1000S", "+"), rec("1", 60501, "1000S1000M", "+"))
+	expect_equal(span_of(segs(x)), c("1:60001-61000+", "1:60501-61500+"))
+	## the same junction with 5 bp of homology (read overlap 5, reference step 505)
+	x = toy_recs(rec("1", 60001, "1000M1000S", "+"), rec("1", 60496, "995S1005M", "+"))
+	expect_equal(span_of(segs(x)), c("1:60001-61000+", "1:60496-61500+"))
+})
+
 ## ---- get.readL ----
 test_that("get.readL dedups by qname and drops NA qwidth", {
 	al = toy_alns()

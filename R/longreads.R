@@ -84,17 +84,26 @@ smooth.cigar = function(alignments = NULL, smooth.thresh = 50){
 #'
 #' @description
 #' taken from alignments2gg, spits out intermediate gWalk object w/ nodes + edges lifted to ref
-#' coords
+#' coords. With `ignore.overlaps = TRUE`, two segments that follow each other in a read, on the same
+#' chromosome and strand, whose read ranges overlap and that put the shared read bases on the same
+#' reference bases (within `join.tol` bp) are joined into one segment, so that overlapping
+#' alignment records along one stretch do not step back; other overlaps (junctions, fold-backs)
+#' stay as they are.
 #'
 #' @param alignments GRanges or GRangesList of pooled reads
 #' @param ignore.overlaps (default = T) logical for whether to ignore overlaps in alignments when
 #' lifting to reference
 #' @param drop (default = 0) integer for dropping nodes in read space
 #' @param verbose (default = T)
+#' @param join.tol (default = 50) bp: with `ignore.overlaps = TRUE`, how far the second segment's
+#' reference start may be from where the first segment puts the shared read bases for the two to
+#' be joined. Read positions after [smooth.cigar()] are off by (small deletions - small
+#' insertions), so the two rarely agree exactly; a negative value joins nothing.
 #' @return gWalk object with nodes and edges lifted to reference coordinates
 #' @author Marcin Imielinski, Joe DeRose, Xiaotong Yao, Andrew Ma
 #' @export
-alignments2gw = function(alignments, drop = 0, ignore.overlaps = TRUE, verbose = TRUE){
+alignments2gw = function(alignments, drop = 0, ignore.overlaps = TRUE, verbose = TRUE,
+	join.tol = 50){
 
 	if (inherits(alignments, 'GRangesList') | inherits(alignments, 'CompressedGRangesList')){
 		alignments = grl.unlist(alignments)
@@ -153,12 +162,68 @@ alignments2gw = function(alignments, drop = 0, ignore.overlaps = TRUE, verbose =
 		new.grr.dt <- new.grr.dt[!duplicated(new.grr.dt$link.id)]
 		# ensure order is preserved
 		new.grr.dt <- new.grr.dt[order(new.grr.dt$qname, new.grr.dt$links.x.ranges.start)]
+		# each segment keeps its full reference range, so where two records align the same read
+		# bases to the same reference bases the walk would step back by the overlap: join those
+		new.grr.dt <- join_same_placement(new.grr.dt, tol = join.tol, verbose = verbose)
 		grr <-  dt2gr(new.grr.dt)
 	}
 
 	grw <- gW(grl = split(grr, grr$qname))
 
 	return(grw)
+}
+
+#' Join consecutive segments of a read that put the same read bases on the same reference bases
+#'
+#' Helper of [alignments2gw()]. `dt` has one row per alignment link: seqnames, start, end and strand
+#' are its reference range, links.x.ranges.start/end its read range (read orientation; a link is
+#' one M run, so both ranges have the same width); rows are ordered by qname and read start. A row is joined to the segment before it (the previous row, or the run of rows
+#' already joined) when both are on the same read, chromosome and strand, the read ranges overlap
+#' (o > 0, o = read bases from the row's first base to the segment's last base) and the row's
+#' reference range starts where the segment puts that first base: on '+', start = segment end -
+#' o + 1; on '-', end = segment start + o - 1; each within `tol` bp. A joined segment spans the
+#' reference and read ranges of its rows, and keeps the other columns of its first row. All other
+#' rows are left as they are: other chromosome or strand (e.g. fold-backs), no read overlap (e.g.
+#' a tandem duplication junction), or a reference step that the read overlap does not explain.
+#' @noRd
+join_same_placement <- function(dt, tol = 50, verbose = TRUE) {
+	n <- nrow(dt)
+	if (n < 2)
+		return(dt)
+	qn  <- dt$qname
+	chr <- as.character(dt$seqnames)
+	str <- as.character(dt$strand)
+	qs  <- dt$links.x.ranges.start; qe <- dt$links.x.ranges.end
+	rs  <- dt$start; re <- dt$end
+	grp <- integer(n)
+	grp[1] <- 1L
+	cq <- qe[1]; cs <- rs[1]; ce <- re[1]  # current segment: last read base, reference start, end
+	for (i in 2:n) {
+		o <- cq - qs[i] + 1
+		join <- qn[i] == qn[i - 1] && chr[i] == chr[i - 1] && str[i] == str[i - 1] && o > 0 &&
+			abs(if (str[i] == "-") re[i] - (cs + o - 1) else rs[i] - (ce - o + 1)) <= tol
+		if (join) {
+			grp[i] <- grp[i - 1]
+			cq <- max(cq, qe[i]); cs <- min(cs, rs[i]); ce <- max(ce, re[i])
+		} else {
+			grp[i] <- grp[i - 1] + 1L
+			cq <- qe[i]; cs <- rs[i]; ce <- re[i]
+		}
+	}
+	if (verbose)
+		message('>>> joined ', n - grp[n], ' segment(s) to the one before (same reference placement)')
+	if (grp[n] == n)
+		return(dt)
+	# one row per segment: the first row, with the union of its rows' reference and read ranges
+	span <- data.table(grp, rs, re, qs, qe)[, .(rs = min(rs), re = max(re),
+		qs = min(qs), qe = max(qe)), by = grp]
+	out <- dt[!duplicated(grp)]
+	out[, `:=`(start = span$rs, end = span$re,
+		links.y.ranges.start = span$rs, links.y.ranges.end = span$re,
+		links.y.ranges.width = span$re - span$rs + 1L,
+		links.x.ranges.start = span$qs, links.x.ranges.end = span$qe,
+		links.x.ranges.width = span$qe - span$qs + 1L)]
+	out
 }
 
 
