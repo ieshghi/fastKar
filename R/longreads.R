@@ -1092,6 +1092,11 @@ score_others <- function(pr, eid, prdt, pairs.dt, PLOTDIR, OUTDIR,
 #' for one pair/event and saves the outputs (rds files + loglik csv) in cfg$outdir. Skips if all
 #' outputs exist unless force = TRUE.
 #'
+#' The settings that affect the results (cfg entries, else the function defaults) and the fastKar
+#' version are saved as `settings_<pr>_<eid>.rds` next to the outputs. Reusing outputs whose stored
+#' settings differ from `cfg` gives a warning naming the entries; outputs without stored settings
+#' are reused with a message.
+#'
 #' @param pr pair id
 #' @param eid event id
 #' @param pairs.dt pairs data.table (columns pair, complex, tumor_bam_ont)
@@ -1110,8 +1115,26 @@ build_event <- function(pr, eid, pairs.dt, cfg, force = FALSE) {
 		disjoin = fp("disjoin"), samp_kars = fp("samp_kars"),
 		map = fp("map"), probdists = fp("probdists"), loglik = csv)
 
+	# settings that affect the results, with the defaults the functions below would apply
+	def <- function(key, f) if (is.null(cfg[[key]])) formals(f)[[key]] else cfg[[key]]
+	settings <- list(snap = cfg$snap, pad = cfg$pad, ftpad = cfg$ftpad,
+		ftpad.frac = def("ftpad.frac", event_graph),
+		snap.precise = def("snap.precise", disjoin_graph),
+		snap.reads = def("snap.reads", map_reads),
+		min.support = def("min.support", disjoin_graph),
+		nsamp = cfg$nsamp, seed = cfg$seed, minsize = cfg$minsize,
+		version = as.character(utils::packageVersion("fastKar")))
+
 	# rerun only what's missing (force = TRUE to rebuild)
 	if (!force && all(file.exists(unlist(row[, !c("pair","ev.id")])))) {
+		if (file.exists(fp("settings"))) {
+			old <- readRDS(fp("settings"))
+			changed <- Filter(function(k) !isTRUE(all.equal(old[[k]], settings[[k]])),
+				names(settings))
+			if (length(changed))
+				warning(pr, "_", eid, ": cached outputs were built with different settings (",
+					paste(changed, collapse = ", "), "); use force = TRUE to rebuild")
+		} else message(pr, "_", eid, ": no stored settings with the cached outputs, not checked")
 		message(pr, "_", eid, ": cached, skipping")
 		return(row)
 	}
@@ -1138,6 +1161,7 @@ build_event <- function(pr, eid, pairs.dt, cfg, force = FALSE) {
 	staveRDS(map, fp("map"))
 	staveRDS(pd, fp("probdists"))
 	fwrite(ll, csv)
+	staveRDS(settings, fp("settings"))
 	row
 }
 

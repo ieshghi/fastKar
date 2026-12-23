@@ -27,6 +27,12 @@ Runs event_graph, read_walk, disjoin_graph, sample_kars, map_reads, kar_probdist
 for one pair/event and saves the outputs (rds files + loglik csv) in cfg$outdir. Skips if all
 outputs exist unless force = TRUE.
 }
+\details{
+The settings that affect the results (cfg entries, else the function defaults) and the fastKar
+version are saved as \code{settings_<pr>_<eid>.rds} next to the outputs. Reusing outputs whose stored
+settings differ from \code{cfg} gives a warning naming the entries; outputs without stored settings
+are reused with a message.
+}
 \author{
 Andrew Ma
 }

@@ -710,6 +710,54 @@ test_that("score_others: snap.reads = FALSE maps raw reads; TRUE snaps onto the 
 	expect_false(isTRUE(all.equal(on$res$summary$sumloglik, off$res$summary$sumloglik)))
 })
 
+test_that("build_event saves its settings and warns when a cached build used other ones", {
+	skip_if_no_loosefix()
+	d = withr::local_tempdir()
+	gg = toy_graph()
+	gg$set(events = data.table(ev.id = 1L, footprint = "1:1-3000000,2:1-3000000"))
+	pairs.dt = data.table(pair = "P", complex = file.path(d, "complex.rds"))
+	saveRDS(gg, pairs.dt$complex)
+	## no bam: the reads are given
+	r = GenomicRanges::GRanges(c("2", "1", "1", "2", "1", "2"),
+		IRanges::IRanges(c(1500000, 1000000, 1200000, 1200000, 2300000, 100000),
+			c(2000000, 1500000, 1800000, 2600000, 2400000, 200000)),
+		strand = "+")
+	r$qname = c("s", "s", "r1", "r3", "n", "n")
+	gw = gGnome::gW(grl = S4Vectors::split(r, r$qname))
+	r$qwidth = 1000000L
+	testthat::local_mocked_bindings(.package = "fastKar",
+		read_walk = function(...) list(e.rs = r, e.gw = gw))
+	cfg = list(outdir = d, snap = 250, pad = 50, ftpad = 1e4, seed = 1, nsamp = 5,
+		mc.cores = 1, minsize = 0)
+	build = function(cfg, ...) build_event("P", 1L, pairs.dt, cfg, ...)
+	row = quiet(build(cfg))
+	f = file.path(d, "settings_P_1.rds")
+	s = readRDS(f)
+	expect_identical(names(s), c("snap", "pad", "ftpad", "ftpad.frac", "snap.precise",
+		"snap.reads", "min.support", "nsamp", "seed", "minsize", "version"))
+	expect_equal(s[c("ftpad.frac", "snap.precise", "snap.reads", "min.support")],
+		list(ftpad.frac = 0.1, snap.precise = 30, snap.reads = TRUE, min.support = 3))
+	## same settings, also with a default written out: reused silently
+	suppressMessages(expect_no_warning(expect_identical(build(cfg), row)))
+	suppressMessages(expect_no_warning(build(c(cfg, list(snap.precise = 30)))))
+	## changed entries are named, the cache is kept as it is
+	suppressMessages(expect_warning(
+		expect_identical(build(c(cfg, list(snap.precise = 250))), row),
+		"different settings (snap.precise)", fixed = TRUE))
+	cfg2 = cfg
+	cfg2$nsamp = 6
+	cfg2$min.support = 2L
+	suppressMessages(expect_warning(build(cfg2), "(min.support, nsamp)", fixed = TRUE))
+	expect_identical(readRDS(f), s)
+	## force = TRUE rebuilds and stores the new settings
+	quiet(build(cfg2, force = TRUE))
+	expect_equal(readRDS(f)$nsamp, 6)
+	## a cache without stored settings is reused with a message
+	unlink(f)
+	expect_message(expect_identical(build(cfg), row), "no stored settings")
+	expect_false(file.exists(f))
+})
+
 ## ---- event_graph: chromosome names and lengths come from the graph ----
 test_that("event_graph takes names and lengths from the graph (chr-prefixed, non-hg19, and chr-less)", {
 	gg0 = toy_graph()  # chromosomes "1", "2", 3e6 long each, so not hg19
