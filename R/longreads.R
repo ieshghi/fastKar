@@ -949,9 +949,10 @@ compare_kars_data <- function(pr, eid, prdt, rank.a = 1, rank.b = -1,
 #' @param N_WALKS (default = 100) karyotypes sampled per graph
 #' @param seed (default = 1) random seed
 #' @param snap (default = 250) read-end snapping window of the event's imprecise anchors; should be
-#' the `snap` the event was built with (see [read_snap_windows()]); fig2's matrix_cross_score()
-#' relies on this default. A warning is given if the stored disjoin has `snap.win` windows that
-#' differ from the recomputed ones
+#' the `snap` the event was built with (see [read_snap_windows()]); callers that don't pass snap /
+#' snap.precise / snap.reads rely on these defaults matching the settings the event was built with.
+#' A warning is given if the stored disjoin has `snap.win` windows that differ from the recomputed
+#' ones
 #' @param snap.precise (default = 30) read-end snapping window of the event's precise anchors
 #' @param snap.reads (default = TRUE) snap the junction-side read ends onto the event's own anchor
 #' cuts (`dis.bps` of the stored disjoin; windows recomputed with [read_snap_windows()], so
