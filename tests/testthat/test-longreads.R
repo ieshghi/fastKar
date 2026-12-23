@@ -474,6 +474,22 @@ test_that("orientation end to end: disjoin_graph() cuts carry the breakend orien
 	expect_identical(unname(words_of(rr, dj$e.dis, snap.reads = FALSE)[c("r1", "r2")]), old)
 })
 
+test_that("disjoin_graph passes min.support to the clustering of novel breakpoints", {
+	gg = toy_graph()
+	## two reads share a junction far from every anchor: 2 breakpoints at each of its sides
+	rd = toy_split_read(c("1", "2", "1", "2"), c(2300000, 100000, 2300010, 100010),
+		c(2400000, 200000, 2400010, 200000), "+", c("n1", "n1", "n2", "n2"))
+	novel = function(...) {
+		cu = quiet(disjoin_graph(gg, rd, snap = 250, ...))$dis.bps
+		cu[!cu$anchor]
+	}
+	expect_length(novel(), 0)
+	expect_length(novel(min.support = 3L), 0)
+	two = novel(min.support = 2L)
+	expect_length(two, 2)
+	expect_identical(two$support, c(2L, 2L))
+})
+
 ## ---- sample_kars / map_reads / kar_probdists / score_kars ----
 test_that("sample_kars is deterministic for a fixed seed and freezes REF-only nodes", {
 	fine = toy_fine_graph()

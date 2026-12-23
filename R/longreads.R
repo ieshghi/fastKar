@@ -651,17 +651,19 @@ read_walk <- function(pr, e.gr, pairs.dt, pad = 50) {
 #' @param pad (default = 50) gap used to cluster novel breakpoints
 #' @param snap.precise (default = 30) read-end snapping window (bp) of precise anchors (see
 #' [read_snap_windows()]); does not change the cuts
+#' @param min.support (default = 3) minimum number of read breakpoints that make a novel
+#' breakpoint (one away from every anchor), passed to [jct.filter()]
 #' @return list with `e.dis` (disjoined gGraph) and `dis.bps` (GRanges of breakpoints with
 #' `support`, `anchor`, `precise` and `snap.win`)
 #' @author Andrew Ma
 #' @export
-disjoin_graph <- function(e.gg, e.gw, snap, pad = 50, snap.precise = 30) {
+disjoin_graph <- function(e.gg, e.gw, snap, pad = 50, snap.precise = 30, min.support = 3L) {
 	e.r.gg  <- e.gw$graph
 	message("filtering junctions...")
 	dis.bps <- jct.filter(bp = gr.start(e.r.gg$junctions[type == "ALT"]$breakpoints),
 		anchors = gr.start(e.gg$junctions[type == "ALT"]$breakpoints),
 		snap = snap,
-		gap = pad, min.support = 3, ignore.strand = TRUE,
+		gap = pad, min.support = min.support, ignore.strand = TRUE,
 		keep.unsupported.anchors = TRUE)
 	new.bps.n <- sum(mcols(dis.bps)$anchor==F)
 	message(paste0("introducing ",new.bps.n," new breakpoints..."))
@@ -1094,8 +1096,8 @@ score_others <- function(pr, eid, prdt, pairs.dt, PLOTDIR, OUTDIR,
 #' @param eid event id
 #' @param pairs.dt pairs data.table (columns pair, complex, tumor_bam_ont)
 #' @param cfg list with outdir, snap, pad, ftpad, seed, nsamp, mc.cores, minsize; optional
-#' snap.precise, snap.reads and ftpad.frac (if absent, the defaults of disjoin_graph(), map_reads()
-#' and event_graph() apply)
+#' snap.precise, snap.reads, ftpad.frac and min.support (if absent, the defaults of
+#' disjoin_graph(), map_reads() and event_graph() apply)
 #' @param force (default = FALSE) rebuild even if outputs exist
 #' @return one-row manifest data.table of output paths
 #' @author Andrew Ma
@@ -1119,7 +1121,7 @@ build_event <- function(pr, eid, pairs.dt, cfg, force = FALSE) {
 	g    <- do.call(event_graph, c(list(pr, eid, pairs.dt, ftpad = cfg$ftpad), opt("ftpad.frac")))
 	rd   <- read_walk(pr, g$e.gr, pairs.dt, pad = cfg$pad)
 	dj   <- do.call(disjoin_graph, c(list(g$e.gg, rd$e.gw, snap = cfg$snap, pad = cfg$pad),
-		opt("snap.precise")))
+		opt(c("snap.precise", "min.support"))))
 	kars <- sample_kars(dj$e.dis, n = cfg$nsamp, seed = cfg$seed, freeze = TRUE)
 	rdst <- get.readL(rd$e.rs)
 	map  <- do.call(map_reads, c(list(rd$e.gw, dj$e.dis, minsize = cfg$minsize,

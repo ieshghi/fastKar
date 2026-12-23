@@ -4,7 +4,7 @@
 \alias{disjoin_graph}
 \title{Disjoin the event graph on read breakpoints}
 \usage{
-disjoin_graph(e.gg, e.gw, snap, pad = 50, snap.precise = 30)
+disjoin_graph(e.gg, e.gw, snap, pad = 50, snap.precise = 30, min.support = 3L)
 }
 \arguments{
 \item{e.gg}{event gGraph}
@@ -18,6 +18,9 @@ read-end snapping window of imprecise anchors (see \code{\link[=read_snap_window
 
 \item{snap.precise}{(default = 30) read-end snapping window (bp) of precise anchors (see
 \code{\link[=read_snap_windows]{read_snap_windows()}}); does not change the cuts}
+
+\item{min.support}{(default = 3) minimum number of read breakpoints that make a novel
+breakpoint (one away from every anchor), passed to \code{\link[=jct.filter]{jct.filter()}}}
 }
 \value{
 list with \code{e.dis} (disjoined gGraph) and \code{dis.bps} (GRanges of breakpoints with
