@@ -210,8 +210,8 @@ def quiet_theta(X, v_rows, v_cols):
 	from scipy.special import gammaln
 	if np.any(X.sum(1) == 0):
 		empty = np.sum(X.sum(1) == 0)
-		raise ValueError(f'quiet_theta: {empty} of {len(X)} amplicon bins '
 		raise ValueError(f'quiet_theta: {empty} of {len(X)} amplicon bins have no '
+			f'contacts with the {X.shape[1]} quiet bins, so theta cannot be fitted')
 	exposure = np.asarray(v_rows, float)[:, None] * np.asarray(v_cols, float)[None, :]
 	def nll(log_theta):
 		theta = np.exp(log_theta)
