@@ -4,7 +4,7 @@
 \alias{read_snap_windows}
 \title{Read-snapping windows for the cuts of a disjoined event graph}
 \usage{
-read_snap_windows(dis.bps, e.gg, snap, snap.precise = 30)
+read_snap_windows(dis.bps, e.gg, snap, snap.precise = 100)
 }
 \arguments{
 \item{dis.bps}{GRanges of cuts from \code{\link[=jct.filter]{jct.filter()}} (column \code{anchor}; may be absent if there were
@@ -14,7 +14,7 @@ no anchors)}
 
 \item{snap}{window (bp) for imprecise anchors, normally the \code{snap} used to build the cuts}
 
-\item{snap.precise}{(default = 30) window (bp) for precise anchors; capped at \code{snap}, with a
+\item{snap.precise}{(default = 100) window (bp) for precise anchors; capped at \code{snap}, with a
 warning when the cap changes it}
 }
 \value{

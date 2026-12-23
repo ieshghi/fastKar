@@ -7,7 +7,7 @@
 jct.filter(
   bp,
   anchors,
-  snap = 250,
+  snap = 100,
   gap = 50,
   min.support = 3L,
   ignore.strand = TRUE,
@@ -19,7 +19,7 @@ jct.filter(
 
 \item{anchors}{GRanges of width-1 breakpoints to snap onto first}
 
-\item{snap}{(default = 250) integer for maximum distance to first snap read breakpoints to
+\item{snap}{(default = 100) integer for maximum distance to first snap read breakpoints to
 anchors}
 
 \item{gap}{(default = 50) integer for largest gap size to collapse}

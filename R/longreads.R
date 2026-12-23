@@ -319,8 +319,9 @@ map.fine <- function(gws, gg, minsize=0, return.gw = TRUE, cuts = NULL){
 #' left out of the search); if it lies within that anchor's `snap.win` bp, the read end is moved
 #' onto the cut (start-side s -> cut + 1, end-side e -> cut). An end is left alone if moving it
 #' would empty the segment. Read ends that are not at a read junction are never moved. Breakpoints
-#' that jct.filter absorbed into a precise anchor but lie more than `snap.win` bp from it (31-250
-#' bp by default) are deliberately not moved: they keep their partial node.
+#' that jct.filter absorbed into a precise anchor but lie more than `snap.win` bp from it (possible
+#' only when `snap.precise` < `snap`; both are 100 by default) are deliberately not moved: they keep
+#' their partial node.
 #'
 #' JaBbA graphs place '+' breakends 1 bp after the VCF POS (JaBbA's karyograph cuts after p on both
 #' strands), while read alignments follow the VCF position; snapping absorbs this.
@@ -401,13 +402,13 @@ snap_read_ends <- function(qq, cuts) {
 #' no anchors)
 #' @param e.gg event gGraph whose ALT junctions gave the anchors
 #' @param snap window (bp) for imprecise anchors, normally the `snap` used to build the cuts
-#' @param snap.precise (default = 30) window (bp) for precise anchors; capped at `snap`, with a
+#' @param snap.precise (default = 100) window (bp) for precise anchors; capped at `snap`, with a
 #' warning when the cap changes it
 #' @return `dis.bps` with logical column `precise` (NA for novel cuts) and integer column
 #' `snap.win`
 #' @author Andrew Ma
 #' @export
-read_snap_windows <- function(dis.bps, e.gg, snap, snap.precise = 30) {
+read_snap_windows <- function(dis.bps, e.gg, snap, snap.precise = 100) {
 	# a wider precise window could carry a read end across a novel cut
 	if (snap.precise > snap) {
 		warning("snap.precise (", snap.precise, ") capped at snap (", snap, ")")
@@ -499,7 +500,7 @@ jct.cluster <- function(bp, gap = 50, min.support = 3L, ignore.strand = TRUE) {
 #'
 #' @param bp GRanges of width-1 breakpoints
 #' @param anchors GRanges of width-1 breakpoints to snap onto first
-#' @param snap (default = 250) integer for maximum distance to first snap read breakpoints to
+#' @param snap (default = 100) integer for maximum distance to first snap read breakpoints to
 #' anchors
 #' @param gap (default = 50) integer for largest gap size to collapse
 #' @param min.support (default = 3) integer for minimum number of breakpoints to support a cluster
@@ -509,7 +510,7 @@ jct.cluster <- function(bp, gap = 50, min.support = 3L, ignore.strand = TRUE) {
 #' @return GRanges of collapsed breakpoints with support mcol
 #' @author Andrew Ma
 #' @export
-jct.filter <- function(bp, anchors, snap = 250, gap = 50, min.support = 3L,
+jct.filter <- function(bp, anchors, snap = 100, gap = 50, min.support = 3L,
 	ignore.strand = TRUE,
 	keep.unsupported.anchors = TRUE) {
 	b <- granges(bp)
@@ -649,7 +650,7 @@ read_walk <- function(pr, e.gr, pairs.dt, pad = 50) {
 #' @param snap integer, max distance to snap read breakpoints to event-graph anchors; also the
 #' read-end snapping window of imprecise anchors (see [read_snap_windows()])
 #' @param pad (default = 50) gap used to cluster novel breakpoints
-#' @param snap.precise (default = 30) read-end snapping window (bp) of precise anchors (see
+#' @param snap.precise (default = 100) read-end snapping window (bp) of precise anchors (see
 #' [read_snap_windows()]); does not change the cuts
 #' @param min.support (default = 3) minimum number of read breakpoints that make a novel
 #' breakpoint (one away from every anchor), passed to [jct.filter()]
@@ -657,7 +658,7 @@ read_walk <- function(pr, e.gr, pairs.dt, pad = 50) {
 #' `support`, `anchor`, `precise` and `snap.win`)
 #' @author Andrew Ma
 #' @export
-disjoin_graph <- function(e.gg, e.gw, snap, pad = 50, snap.precise = 30, min.support = 3L) {
+disjoin_graph <- function(e.gg, e.gw, snap, pad = 50, snap.precise = 100, min.support = 3L) {
 	e.r.gg  <- e.gw$graph
 	message("filtering junctions...")
 	dis.bps <- jct.filter(bp = gr.start(e.r.gg$junctions[type == "ALT"]$breakpoints),
@@ -955,12 +956,12 @@ compare_kars_data <- function(pr, eid, prdt, rank.a = 1, rank.b = -1,
 #' @param minsize (default = 0) minimum node width
 #' @param N_WALKS (default = 100) karyotypes sampled per graph
 #' @param seed (default = 1) random seed
-#' @param snap (default = 250) read-end snapping window of the event's imprecise anchors; should be
+#' @param snap (default = 100) read-end snapping window of the event's imprecise anchors; should be
 #' the `snap` the event was built with (see [read_snap_windows()]); callers that don't pass snap /
 #' snap.precise / snap.reads rely on these defaults matching the settings the event was built with.
 #' A warning is given if the stored disjoin has `snap.win` windows that differ from the recomputed
 #' ones
-#' @param snap.precise (default = 30) read-end snapping window of the event's precise anchors
+#' @param snap.precise (default = 100) read-end snapping window of the event's precise anchors
 #' @param snap.reads (default = TRUE) snap the junction-side read ends onto the event's own anchor
 #' cuts (`dis.bps` of the stored disjoin; windows recomputed with [read_snap_windows()], so
 #' disjoins stored without `snap.win` work) before mapping the reads onto the union partition, as
@@ -971,7 +972,7 @@ compare_kars_data <- function(pr, eid, prdt, rank.a = 1, rank.b = -1,
 #' @export
 score_others <- function(pr, eid, prdt, pairs.dt, PLOTDIR, OUTDIR,
 	rank.self = 1, minsize = 0, N_WALKS = 100, seed = 1,
-	snap = 250, snap.precise = 30, snap.reads = TRUE){
+	snap = 100, snap.precise = 100, snap.reads = TRUE){
 	if (is.character(prdt)) prdt <- readRDS(prdt)  # accept path or table, as load_event does
 	e <- load_event(pr, eid, prdt)
 	others.prs <- setdiff(prdt$pair, pr)

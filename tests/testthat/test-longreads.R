@@ -248,6 +248,12 @@ test_that("read_snap_windows: precise anchors get snap.precise, IMPRECISE/DSCRD 
 	cu = toy_cuts(gg)  # no VCF fields -> all anchors precise
 	expect_identical(cu$snap.win, c(30L, 30L, 30L, 30L, NA))
 	expect_identical(cu$precise, c(TRUE, TRUE, TRUE, TRUE, NA))
+	## defaults: one window of 100 bp
+	expect_identical(read_snap_windows(cu[, c("support", "anchor")], gg, 250)$snap.win,
+		c(100L, 100L, 100L, 100L, NA))
+	expect_identical(c(formals(jct.filter)$snap, formals(score_others)$snap,
+		formals(score_others)$snap.precise, formals(disjoin_graph)$snap.precise),
+		c(100, 100, 100, 100))
 	cu = toy_cuts(gg, imprecise.edge = 5)  # edge 5's breakpoints: 2:2000000 and 1:1000000
 	key = paste(as.character(GenomicRanges::seqnames(cu)), BiocGenerics::start(cu))
 	expect_identical(cu$snap.win[match(c("2 2000000", "1 1000000", "1 2000000", "2 1000000"),
@@ -703,7 +709,7 @@ test_that("score_others: snap.reads = FALSE maps raw reads; TRUE snaps onto the 
 	## TRUE: the split read loses its 1-bp node; the other reads are unchanged; summary = scores
 	## of the snapped words
 	w.new = quiet(map_reads(gw, on$self.dis,
-		dis.bps = read_snap_windows(dj$dis.bps, gg, 250, 30)))$words
+		dis.bps = read_snap_windows(dj$dis.bps, gg, 100)))$words
 	expect_identical(base::lengths(strsplit(c(w.old$s, w.new$s), "\\|")), c(3L, 2L))
 	expect_identical(w.new[c("n", "r1", "r3")], w.old[c("n", "r1", "r3")])
 	expect_equal(on$res$summary$sumloglik, sll(on$pd, w.new))
@@ -736,13 +742,13 @@ test_that("build_event saves its settings and warns when a cached build used oth
 	expect_identical(names(s), c("snap", "pad", "ftpad", "ftpad.frac", "snap.precise",
 		"snap.reads", "min.support", "nsamp", "seed", "minsize", "version"))
 	expect_equal(s[c("ftpad.frac", "snap.precise", "snap.reads", "min.support")],
-		list(ftpad.frac = 0.1, snap.precise = 30, snap.reads = TRUE, min.support = 3))
+		list(ftpad.frac = 0.1, snap.precise = 100, snap.reads = TRUE, min.support = 3))
 	## same settings, also with a default written out: reused silently
 	suppressMessages(expect_no_warning(expect_identical(build(cfg), row)))
-	suppressMessages(expect_no_warning(build(c(cfg, list(snap.precise = 30)))))
+	suppressMessages(expect_no_warning(build(c(cfg, list(snap.precise = 100)))))
 	## changed entries are named, the cache is kept as it is
 	suppressMessages(expect_warning(
-		expect_identical(build(c(cfg, list(snap.precise = 250))), row),
+		expect_identical(build(c(cfg, list(snap.precise = 30))), row),
 		"different settings (snap.precise)", fixed = TRUE))
 	cfg2 = cfg
 	cfg2$nsamp = 6
