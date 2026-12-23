@@ -322,6 +322,9 @@ map.fine <- function(gws, gg, minsize=0, return.gw = TRUE, cuts = NULL){
 #' that jct.filter absorbed into a precise anchor but lie more than `snap.win` bp from it (31-250
 #' bp by default) are deliberately not moved: they keep their partial node.
 #'
+#' JaBbA graphs place '+' breakends 1 bp after the VCF POS (JaBbA's karyograph cuts after p on both
+#' strands), while read alignments follow the VCF position; snapping absorbs this.
+#'
 #' Only anchors whose breakend orientation matches the read end's side are searched: a start-side
 #' end snaps only to the cut of a '+' breakend (a segment that starts right after the cut), an
 #' end-side end only to the cut of a '-' breakend (a segment that ends at the cut). The orientation
@@ -340,6 +343,8 @@ map.fine <- function(gws, gg, minsize=0, return.gw = TRUE, cuts = NULL){
 #' @author Andrew Ma
 #' @keywords internal
 snap_read_ends <- function(qq, cuts) {
+	# JaBbA graphs place '+' breakends 1 bp after the VCF POS (JaBbA's karyograph cuts after p on
+	# both strands), while read alignments follow the VCF position; snapping absorbs this
 	if (is.null(cuts$snap.win)) stop("cuts need a snap.win column (see read_snap_windows())")
 	a <- cuts[!is.na(cuts$snap.win)]
 	if (!length(a) || !length(qq)) return(qq)

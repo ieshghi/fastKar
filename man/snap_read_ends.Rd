@@ -27,6 +27,9 @@ onto the cut (start-side s -> cut + 1, end-side e -> cut). An end is left alone 
 would empty the segment. Read ends that are not at a read junction are never moved. Breakpoints
 that jct.filter absorbed into a precise anchor but lie more than \code{snap.win} bp from it (31-250
 bp by default) are deliberately not moved: they keep their partial node.
+
+JaBbA graphs place '+' breakends 1 bp after the VCF POS (JaBbA's karyograph cuts after p on both
+strands), while read alignments follow the VCF position; snapping absorbs this.
 }
 \details{
 Only anchors whose breakend orientation matches the read end's side are searched: a start-side
