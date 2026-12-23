@@ -22,17 +22,18 @@ close = lambda a, b, tol=1e-9: np.allclose(a, b, rtol=tol, atol=0)
 g = pr.Graph.load(folder)
 h = pr.HiC.load(folder, g)
 sn, circ = pr.read_gwalks(folder + '/truth_gwalks.json')
-b_of = lambda perms: pr.b_from_perms(g, perms)
+b_of = lambda perms: pr.wiring_from_perms(g, perms)
 check('truth NLL',
 	close(pr.nll(g, h, b_of(pr.walks_to_perms(g, sn, circ)), conserve=False), R['truth_nll']))
 bs = [jnp.asarray(b) for b in R['b']]
-check('random wirings valid (check_b)', all(len(pr.check_b(g, b)) == len(g.var_a) for b in bs))
-rb = pr.random_b(g, jax.random.PRNGKey(0), 10)
-check('random_b == frozen wirings', (np.asarray(rb) == np.array(R['b'])).all())
+check('random wirings valid (check_wiring)', all(
+	len(pr.check_wiring(g, b)) == len(g.var_a) for b in bs))
+rb = pr.random_wirings(g, jax.random.PRNGKey(0), 10)
+check('random_wirings == frozen wirings', (np.asarray(rb) == np.array(R['b'])).all())
 check('10 full NLLs', close([float(pr.nll(g, h, b, conserve=False)) for b in bs], R['nll']))
-check('perms_from_b round trip',
-	all((np.asarray(pr.b_from_perms(g,
-		pr.perms_from_b(g, b))) == np.asarray(b)).all() for b in bs))
+check('perms_from_wiring round trip',
+	all((np.asarray(pr.wiring_from_perms(g,
+		pr.perms_from_wiring(g, b))) == np.asarray(b)).all() for b in bs))
 T = pr.nll_term(g, h, conserve=False)
 upd = jax.jit(T.update)
 b = bs[0]
@@ -66,7 +67,7 @@ check('conserve: incremental == full after 50 moves',
 	close(float(Tc.value(aux)), float(pr.nll(g, h, b, conserve=True))))
 kars = []
 for b in bs:
-	w, c = pr.perms_to_walks(g, pr.perms_from_b(g, b))
+	w, c = pr.perms_to_walks(g, pr.perms_from_wiring(g, b))
 	kars.append(sorted([list(map(int, k[1])), bool(k[0])] for k in (pr.canonical(a, cc) for a,
 		cc in zip(w, c))))
 check('canonical karyotypes', kars == R['canonical'])
@@ -103,7 +104,7 @@ check('mask: incremental == full after 50 moves',
 ok = True
 for b in bs:
 	Dw = ref.walkdist(g, b)
-	Df = ref.floyd_warshall(ref.fw_costmat(g, pr.perms_from_b(g, b)))
+	Df = ref.floyd_warshall(ref.fw_costmat(g, pr.perms_from_wiring(g, b)))
 	ok &= bool(jnp.all(jnp.abs(Dw - Df) <= 1e-9 * jnp.maximum(1.0, jnp.abs(Df))))
 check('walkdist == Floyd-Warshall (10 wirings)', ok)
 _all = jnp.arange(len(h.tc_uid))

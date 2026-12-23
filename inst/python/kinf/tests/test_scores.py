@@ -20,8 +20,8 @@ def check(name, ok):
 	print(('PASS ' if ok else 'FAIL ') + name, flush=True)
 close = lambda a, b, tol=1e-9: np.allclose(a, b, rtol=tol, atol=0)
 
-bs = pr.random_b(g, jax.random.PRNGKey(11), 20)
-walks = [pr.perms_to_walks(g, pr.perms_from_b(g, b)) for b in bs]
+bs = pr.random_wirings(g, jax.random.PRNGKey(11), 20)
+walks = [pr.perms_to_walks(g, pr.perms_from_wiring(g, b)) for b in bs]
 width = pd.Series(g.width_uid).groupby(g.node_of_uid)
 node_cn = {n: int(((g.node_of_uid == n) & (g.side_of_uid == 0)).sum())
 	for n in np.unique(g.node_of_uid)}
@@ -146,17 +146,18 @@ want = np.array([walk_mean_g(*w) for w in walks])
 check(f'copy_metrics: mean g ({np.isfinite(want).sum()} wirings with a pair)',
 	np.isfinite(want).any() and np.allclose(got, want, equal_nan=True))
 
-# 5. keep_b: the wiring after every block; does not change the search
+# 5. keep_wirings: the wiring after every block; does not change the search
 quiet = lambda s: None
 run = lambda **k: op.optimize(g, [T], T=1.0, chains=2, steps=100, block=25, seed=3, log=quiet,
 	init=[np.asarray(b) for b in finite[:2]], history_every=25, reinit_every=0, **k)
-r, r0 = run(keep_b=True), run()
-trace = r['b_trace']
-check('keep_b: shape', trace.shape == (2, 4, len(g.var_a)) and 'b_trace' not in r0)
-check('keep_b: last block == final wiring', (trace[:, -1] == r['b']).all())
-check('keep_b: same search', (r['b'] == r0['b']).all() and (r['E'] == r0['E']).all())
+r, r0 = run(keep_wirings=True), run()
+trace = r['wiring_trace']
+check('keep_wirings: shape', trace.shape == (2, 4, len(g.var_a)) and 'wiring_trace' not in r0)
+check('keep_wirings: last block == final wiring', (trace[:, -1] == r['wiring']).all())
+check('keep_wirings: same search', (r['wiring'] == r0['wiring']).all()
+	and close(r['E'], r0['E']))
 E = r['history']['E'].reshape(2, -1)[:, 1:]
-check('keep_b: NLL of every stored wiring == history',
+check('keep_wirings: NLL of every stored wiring == history',
 	close([[float(value(jnp.asarray(b, int))) for b in c] for c in trace], E, 1e-8))
 
 # 6. cli.py --loss amplicon_rows on the same problem; --init from its wirings

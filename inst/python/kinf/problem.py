@@ -6,9 +6,16 @@ Encoding (R/inference.R prep_data_for_py): every copy of every half-node has a u
 0-based). A left half has its OUTER end at its genomic left end and its INNER end at the right end;
 a right half the opposite. Junction copies (ext) join OUTER ends of two uids; at a node with CN > 1
 the free variable is a CN x CN 0/1 permutation joining INNER ends of left copies (rows) to right
-copies (cols). End index: 2*uid = genomic left end of the half, 2*uid+1 = right end. A wiring is b:
-for each row of var_a (left inner end of every variable node, concatenated), the right inner end it
-is joined to.
+copies (cols). End index: 2*uid = genomic left end of the half, 2*uid+1 = right end.
+
+A wiring is one candidate karyotype, as a list of integers: for each entry of Graph.var_a (the inner
+ends of the left halves of every node with CN > 1, node after node) the inner end of the right half
+it is joined to. Example, one node of CN 3 with left halves 0, 1, 2 and right halves 3, 4, 5:
+    var_a  = [1, 3, 5]
+    wiring = [6, 8, 10]    half 0 is joined to 3, 1 to 4, 2 to 5
+A move swaps two entries of one node, e.g. to [8, 6, 10]: 0 is now joined to 4, and 1 to 3. The
+copies of a node are interchangeable, so different wirings can be the same karyotype
+(distinct_karyotypes()). perms is the same information as one CN x CN matrix per node.
 """
 import json
 import os
@@ -46,9 +53,9 @@ def inner_end(side, uid):  # end joined to the other half of the node
 class Graph:
 	"""nu, node_of_uid, side_of_uid (0 left, 1 right), width_uid, ext (junction uid pairs),
 	inner_fixed (CN 1 links), var_nodes {node: (left uids, right uids)}, nodes (annotation
-	table), and derived: vnodes (sorted variable nodes), cn, start (block offsets in b), var_a,
-	var_b {node: right inner ends}, lp0 (fixed link partner per end, -1 none), moves
-	(transpositions of rows within a node block of b), move_node."""
+	table), and derived: vnodes (sorted variable nodes), cn, start (block offsets in a wiring),
+	var_a, var_b {node: right inner ends}, lp0 (fixed link partner per end, -1 none), moves
+	(transpositions of rows within a node block of a wiring), move_node."""
 	def __init__(self, nodes, ext, inner_fixed, var_nodes):
 		self.nodes = nodes
 		self.nu = len(nodes)
@@ -105,36 +112,36 @@ class Graph:
 
 #### wirings
 
-def b_from_perms(g, perms):
+def wiring_from_perms(g, perms):
 	return jnp.concatenate([jnp.asarray(g.var_b[n])[jnp.argmax(jnp.asarray(perms[n]),
 		axis=1)] for n in g.vnodes]) \
 		if g.vnodes else jnp.zeros(0, int)
 
-def perms_from_b(g, b):
-	b = np.asarray(b)
+def perms_from_wiring(g, wiring):
+	wiring = np.asarray(wiring)
 	out = {}
 	for n, s, k in zip(g.vnodes, g.start, g.cn):
 		pos = {e: c for c, e in enumerate(g.var_b[n])}
 		M = np.zeros((k, k))
-		M[np.arange(k), [pos[e] for e in b[s:s + k]]] = 1
+		M[np.arange(k), [pos[e] for e in wiring[s:s + k]]] = 1
 		out[n] = M
 	return out
 
-def check_b(g, b):
-	"""b as a numpy int array, or ValueError if it is not a wiring of g"""
-	b = np.asarray(b)
-	if b.ndim != 1 or len(b) != g.cn.sum():
-		raise ValueError(f'init wiring has shape {b.shape}; this problem needs '
+def check_wiring(g, wiring):
+	"""wiring as a numpy int array, or ValueError if it is not a wiring of g"""
+	wiring = np.asarray(wiring)
+	if wiring.ndim != 1 or len(wiring) != g.cn.sum():
+		raise ValueError(f'init wiring has shape {wiring.shape}; this problem needs '
 			f'{g.cn.sum()} entries '
 			f'({len(g.vnodes)} variable nodes): was it made for the same graph and '
 			f'target region?')
 	for n, s, k in zip(g.vnodes, g.start, g.cn):
-		if not np.array_equal(np.sort(b[s:s + k]), np.sort(g.var_b[n])):
+		if not np.array_equal(np.sort(wiring[s:s + k]), np.sort(g.var_b[n])):
 			raise ValueError(f'init wiring is not a permutation at node {n}: same '
 				f'graph and target region?')
-	return b
+	return wiring
 
-def random_b(g, key, k):
+def random_wirings(g, key, k):
 	"""k uniformly random wirings, (k, len(var_a))"""
 	keys = jax.random.split(key, len(g.vnodes))
 	blocks = [jnp.asarray(g.var_b[n])[jax.vmap(lambda q: jax.random.permutation(q,
@@ -272,6 +279,10 @@ def perms_to_walks(g, perms):
 	return walks, circ
 
 def canonical(walk, circular):
+	"""one fixed way of writing a walk, as (circular, nodes): the smallest of the walk and its
+	reverse complement; for a cycle, the smallest of all rotations of both. All rotations are
+	tried (~n^2); R sort_snodes() finds the same one with Booth's algorithm (~n). Not used during
+	the search, only to compare finished karyotypes."""
 	rev = [-s for s in reversed(walk)]
 	if not circular:
 		return (False, min(tuple(walk), tuple(rev)))
@@ -287,8 +298,8 @@ def same_karyotype(w1, c1, w2, c2):
 
 #### walk structure: what every score sees
 
-def walkinfo(g, b):
-	"""exact walk structure of a hard wiring b: which walk every end is on, and where.
+def walkinfo(g, wiring):
+	"""exact walk structure of a wiring: which walk every end is on, and where.
 
 	Returns, per end (index 2*uid or 2*uid+1):
 	  coord  position along its walk (bp)
@@ -296,15 +307,32 @@ def walkinfo(g, b):
 	  L      length of the walk if it is a cycle, else the bp from the walk's head to its tail
 	  iscyc  is the walk a cycle?
 
-	Method: pointer jumping, so that the time grows with log2 of the number of ends and not with
-	the length of the walks. A walker is described by its state a: it enters a half-copy (uid
-	a // 2) at end a and leaves it at the other end, a ^ 1. Its successor is the end that a ^ 1
-	is linked to. Every state first knows only its successor; if every state then replaces its
-	pointer by its pointer's pointer, pointers reach 1, 2, 4, 8, ... steps ahead, and a quantity
-	collected on the way (a sum of widths, a minimum) covers 1, 2, 4, 8, ... states.
-	A walk that ends points to an extra state, the sink. A cycle never reaches it: that is how
-	cycles are recognised. They are then cut open at one place and treated as paths.
-	Every walk is found twice, once per reading direction; one of the two is kept.
+	The doubling trick (pointer jumping, jump() below). Following a walk one half at a time takes
+	as many steps as the walk has halves. Instead all halves work at once. Each starts with its
+	own width and a pointer to the next half; in every round it
+	  - adds the sum held by the half it points to,
+	  - then points to where that half was pointing.
+	Example, a walk of four halves h0-h1-h2-h3 of widths 10, 10, 20, 20:
+	             h0   h1   h2   h3    each points
+	    start    10   10   20   20    1 ahead
+	    round 1  20   30   40   20    2 ahead
+	    round 2  60   50   40   20    past the end
+	In round 2, h0 adds its 20 (h0 + h1) to the 40 of h2 (h2 + h3). The reach doubles every
+	round, so 1000 halves take about 10 rounds. The result is the bp from each half to the end
+	of its walk, which is its position; a distance is the difference of two positions. The same
+	rounds with a minimum instead of a sum give the lowest state of a cycle.
+
+	In the code:
+	  - A state is a half and the direction it is read in, given by the end where it is
+	    entered: state a enters at end a and leaves at the other end, a ^ 1. The next state is
+	    the end that a ^ 1 is joined to.
+	  - The last half of a walk points to an extra state, the sink, which has width 0 and points
+	    to itself, so extra rounds change nothing.
+	  - Pass 1 finds the cycles: their states never reach the sink. Each cycle is cut open at
+	    one place and is then treated as a linear walk.
+	  - Pass 2 finds the positions, and the last state of each walk, which serves as its id.
+	  - Every walk is found twice, once per reading direction; one of the two is kept (either
+	    gives the same distances).
 	Jittable and vmappable."""
 	nu = g.nu
 	n_ends = 2 * nu
@@ -326,7 +354,7 @@ def walkinfo(g, b):
 	# the end every end is linked to: fixed links (lp0) plus those of the wiring; -1 = none
 	partner = jnp.asarray(g.lp0)
 	var_a = jnp.asarray(g.var_a)
-	partner = partner.at[var_a].set(b).at[b].set(var_a) if g.vnodes else partner
+	partner = partner.at[var_a].set(wiring).at[wiring].set(var_a) if g.vnodes else partner
 	next_state = partner[jnp.arange(n_ends) ^ 1]
 	successor = jnp.append(jnp.where(next_state >= 0, next_state, sink), sink)
 
@@ -360,19 +388,19 @@ def walkinfo(g, b):
 	return coord, wid, L, iscyc
 
 class Kar(NamedTuple):
-	"""a wiring b and its walk structure (per end: coord, wid, L, iscyc; see walkinfo)"""
-	b: Any
+	"""a wiring and its walk structure (per end: coord, wid, L, iscyc; see walkinfo)"""
+	wiring: Any
 	coord: Any
 	wid: Any
 	L: Any
 	iscyc: Any
 
-def kar(g, b):
-	return Kar(b, *walkinfo(g, b))
+def kar(g, wiring):
+	return Kar(wiring, *walkinfo(g, wiring))
 
 class Term(NamedTuple):
 	"""a score with an incremental form (optimize.py): init(kar) -> aux; value(aux) -> scalar;
-	update(aux, kar_old, kar_new, i, j) -> aux after swapping rows i, j of b."""
+	update(aux, kar_old, kar_new, i, j) -> aux after swapping rows i, j of the wiring."""
 	init: Callable
 	value: Callable
 	update: Callable
@@ -605,11 +633,11 @@ def contact_model(D, w, tile_of_copy, w_tile, cn_tile, depth, K=None, C=None,
 # contacts below 10 kb are left out of F and G (.cis_integrals()) and added as conserve_E
 CONSERVE_X0 = 1e4
 
-def _Fc(d, K):
+def cis_F(d, K):
 	x0 = CONSERVE_X0
 	return Ffun(jnp.maximum(d, x0), K) - Ffun(x0, K)
 
-def _Gc(x, K):
+def cis_G(x, K):
 	x0 = CONSERVE_X0
 	x = jnp.maximum(x, x0)
 	return Gfun(x, K) - Gfun(x0, K) - Ffun(x0, K) * (x - x0)
@@ -617,8 +645,8 @@ def _Gc(x, K):
 def _seg_cis(x1, x2, L, cyc, K):
 	"""cis contacts (>= 10 kb) of the segment [x1, x2] of a walk of length L: G(x2) - G(x1) +
 	G(L - x1) - G(L - x2), on a cycle (x2 - x1) 2 F(L / 2)"""
-	lin = _Gc(x2, K) - _Gc(x1, K) + _Gc(L - x1, K) - _Gc(L - x2, K)
-	return jnp.where(cyc, (x2 - x1) * 2 * _Fc(L / 2, K), lin)
+	lin = cis_G(x2, K) - cis_G(x1, K) + cis_G(L - x1, K) - cis_G(L - x2, K)
+	return jnp.where(cyc, (x2 - x1) * 2 * cis_F(L / 2, K), lin)
 
 def trans_model(hic, kar, K=None):
 	"""the conserved background of a wiring, as (num, Q, s): the expected tile map is
@@ -627,16 +655,17 @@ def trans_model(hic, kar, K=None):
 	Every copy-bp of the genome has the same total number of contacts, and a fraction alpha of
 	all contacts is background. Tiles with fewer cis contacts therefore get more background
 	(port of R/conserve.R; derivation and notation ~/public_html/reports/balanced_trans_model):
-	    M_IJ = K [(1 - alpha) c_IJ + alpha p_I p_J],   alpha p_I = w_I / G - (1 - alpha) f_I
+	    M_IJ = N_ends [(1 - alpha) c_IJ + alpha p_I p_J],
+	    alpha p_I = w_I / G - (1 - alpha) f_I
 	  G     copy-bp of the genome: the walks plus 2 reference copies outside the graph
 	  Gc    all cis ends of the genome: kernel cis >= 10 kb, plus E per copy-bp below 10 kb
 	  w_I   copy-bp of tile I
 	  f_I   cis ends of the copies of tile I / Gc
 	  c_IJ  C_IJ / Gc
-	  K     contact_ends_per_bp_1x * depth * G
-	The returned values are num_I = alpha p_I, Q = alpha (1 - alpha) / Gc, s = K (1 - alpha) /
-	Gc. G does not depend on the wiring but Gc and f_I do, so a move changes every pixel of the
-	map.
+	  N_ends  all contact ends of the genome: contact_ends_per_bp_1x * depth * G
+	The returned values are num_I = alpha p_I, Q = alpha (1 - alpha) / Gc, s = N_ends
+	(1 - alpha) / Gc. G does not depend on the wiring but Gc and f_I do, so a move changes every
+	pixel of the map.
 
 	s = nan if any tile has alpha p_I < 0 (fastKar: error negative_trans), so the state scores
 	+inf."""
@@ -824,21 +853,20 @@ def nll_of_bins(hic, mu, theta=2.0, weighted=True, diag=False):
 		0.0))
 	return jnp.where(jnp.any(mu < 0) | jnp.any(jnp.isnan(mu)), jnp.inf, total)
 
-def nll(g, hic, b, theta=2.0, weighted=True, conserve=True, diag=False):
-	"""full NLL of the wiring b on the data bins"""
-	return nll_of_bins(hic, to_bins(hic, expected_map(hic, kar(g, b), conserve=conserve)),
+def nll(g, hic, wiring, theta=2.0, weighted=True, conserve=True, diag=False):
+	"""full NLL of a wiring on the data bins"""
+	return nll_of_bins(hic, to_bins(hic, expected_map(hic, kar(g, wiring), conserve=conserve)),
 		theta, weighted, diag)
 
 def nll_term(g, hic, theta=2.0, weighted=True,
 	caps=(64, 128, 256, 512, 1024, 2048, 4096), conserve=True, diag=False):
 	"""the exact NLL as an incremental Term: how a move is scored without recomputing the map.
 
-	A move swaps b[i] and b[j], two rows of one node.
+	A move swaps wiring[i] and wiring[j], two rows of one node.
 	  1. Only the one or two walks through these rows change. They exchange pieces, so the set S
 	     of tile copies on them is the same before and after.
 	  2. Copies on different walks have no cis contacts. So cis contacts change only between
-	  copies
-	     that are both in S: |S|^2 pairs instead of all pairs of tile copies.
+	     copies that are both in S: |S|^2 pairs instead of all pairs of tile copies.
 	  3. These pairs are computed on the old and on the new wiring (contacts_change()), and the
 	     difference is summed into tiles, then bins, and added to the stored map.
 	  4. The NLL. conserve=False (constant background): only the changed pixels are rescored.
@@ -952,16 +980,16 @@ def nll_term(g, hic, theta=2.0, weighted=True,
 	return Term(init, lambda aux: aux[1], update)
 
 def distinct_karyotypes(g, top, k):
-	"""the k lowest-E entries of top (pairs (E, b)) that are distinct karyotypes: list of
-	dict(E, b, walks, circular)"""
+	"""the k lowest-E entries of top (pairs (E, wiring)) that are distinct karyotypes: list of
+	dict(E, wiring, walks, circular)"""
 	out, seen = [], set()
-	for E, b in sorted(top, key=lambda t: t[0]):
-		wk, circ = perms_to_walks(g, perms_from_b(g, b))
+	for E, wiring in sorted(top, key=lambda t: t[0]):
+		wk, circ = perms_to_walks(g, perms_from_wiring(g, wiring))
 		key = tuple(sorted(canonical(w, x) for w, x in zip(wk, circ)))
 		if key in seen:
 			continue
 		seen.add(key)
-		out.append(dict(E=float(E), b=np.asarray(b), walks=wk, circular=circ))
+		out.append(dict(E=float(E), wiring=np.asarray(wiring), walks=wk, circular=circ))
 		if len(out) == k:
 			break
 	return out

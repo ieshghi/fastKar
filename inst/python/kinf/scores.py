@@ -56,8 +56,9 @@ def cis_block(g, hic, rows, cols, caps=(256, 512, 1024, 2048, 4096, 8192, 16384)
 	"""(init, update): the cis contacts between the bins rows and the bins cols (index arrays,
 	disjoint), without the scale s, kept up to date move by move as in problem.nll_term():
 	  init(kar) -> cis block, from scratch
-	  update(cis, kar_old, kar_new, i, j) -> cis block after swapping rows i, j of b
-	Only copies on the walks through the two swapped rows of b change their contacts. Those in
+	  update(cis, kar_old, kar_new, i, j) -> cis block after swapping rows i, j of the
+	    wiring
+	Only copies on the walks through the two swapped rows change their contacts. Those in
 	rows and those in cols are put into buffers of fixed size (caps), chosen separately per
 	side; the rows are done chunk at a time to bound the memory."""
 	K = pr.get_constants()

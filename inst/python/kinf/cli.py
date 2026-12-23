@@ -5,8 +5,8 @@ Input: a problem folder written by prep_data_for_py() in R/inference.R (or from 
 infer_karyotype() in the same file, which writes the folder, calls this script and reads the result
 back as a gWalk). Output (OUT): gwalks.json (best karyotype: signed snode ids on the gGraph passed
 to prep_data_for_py, circular flags; read in R with read_kinf_gwalks()), summary.json, trace.tsv
-(best and every chain's NLL per block), best_b.npy; with --topk K > 1 also topk.json (the K best
-distinct
+(best and every chain's NLL per block), best_wiring.npy; with --topk K > 1 also topk.json (the K
+best distinct
 karyotypes visited: list of {nll, snode.ids, circular}); with --history N > 0 also history.tsv (NLL
 of every chain every N proposals: steps, chain, nll; minus the truth NLL with --truth), for
 convergence plots.
@@ -51,7 +51,7 @@ def parse():
 		help='also write the K best distinct karyotypes visited by any chain '
 		'to topk.json [1: off]')
 	ap.add_argument('--init', metavar='FILE',
-		help='warm start: best_b.npy (or a stack of b rows, .npy) or a gwalks.json / '
+		help='warm start: best_wiring.npy (or a stack of wirings, .npy) or a gwalks.json / '
 		'topk.json from a previous run on the same graph and target region '
 		'(any pix.size); chains take the given wirings in order, round robin')
 	ap.add_argument('--init-random', type=int, default=0, metavar='N',
@@ -120,7 +120,8 @@ def main():
 	nll_truth = None
 	if a.truth:
 		sn, circ = pr.read_gwalks(folder + '/truth_gwalks.json')
-		nll_truth = float(pr.nll(g, hic, pr.b_from_perms(g, pr.walks_to_perms(g, sn, circ)),
+		nll_truth = float(pr.nll(g, hic,
+			pr.wiring_from_perms(g, pr.walks_to_perms(g, sn, circ)),
 			conserve=cons, diag=dg))
 		log(f'truth NLL {nll_truth:.6g} (reported values below are gaps to it)')
 	ref = nll_truth or 0.0
@@ -128,7 +129,7 @@ def main():
 	init = load_init(g, a.init) if a.init else None
 	if init:
 		try:
-			init = [pr.check_b(g, b) for b in init]
+			init = [pr.check_wiring(g, wiring) for wiring in init]
 		except ValueError as e:
 			sys.exit(f'error: --init {a.init}: {e}')
 	os.makedirs(a.out, exist_ok=True)
@@ -141,8 +142,8 @@ def main():
 	with open(os.path.join(a.out, 'trace.tsv'), 'w') as f:
 		f.write('steps\tbest\t' + '\t'.join(f'chain{c}' for c in range(a.chains)) + '\n')
 		if tr:
-			for s, b, cur in zip(tr['steps'], tr['best'], tr['cur']):
-				f.write(f'{s}\t{b - ref:.6g}\t' +
+			for s, lowest, cur in zip(tr['steps'], tr['best'], tr['cur']):
+				f.write(f'{s}\t{lowest - ref:.6g}\t' +
 					'\t'.join(f'{x - ref:.6g}' for x in cur) + '\n')
 	if a.history > 0:
 		with open(os.path.join(a.out, 'history.tsv'), 'w') as f:
@@ -151,9 +152,9 @@ def main():
 				f.write(''.join(f'{s}\t{c}\t{e - ref:.10g}\n' for s, c, e in
 					zip(H['step'], H['chain'], H['E'])))
 
-	wk, circular = pr.perms_to_walks(g, pr.perms_from_b(g, best['b']))
+	wk, circular = pr.perms_to_walks(g, pr.perms_from_wiring(g, best['wiring']))
 	pr.write_gwalks(os.path.join(a.out, 'gwalks.json'), wk, circular)
-	np.save(os.path.join(a.out, 'best_b.npy'), best['b'])
+	np.save(os.path.join(a.out, 'best_wiring.npy'), best['wiring'])
 	if a.topk > 1:
 		top = pr.distinct_karyotypes(g, res['top'], a.topk)
 		with open(os.path.join(a.out, 'topk.json'), 'w') as f:
@@ -208,7 +209,7 @@ def run_amplicon(a, g, hic, folder, log):
 	  mean_g.npy        chains x steps (float): clustering of the gene copies along the linear
 	                    walks, 1-100 Mb; 1 = random (scores.copy_metrics)
 	  wirings.npy       --save-wirings 1: chains x blocks x wiring length; block k (from 0) =
-	                    the state after step (k + 1) x --block (problem.perms_from_b(),
+	                    the state after step (k + 1) x --block (problem.perms_from_wiring(),
 	                    perms_to_walks() give its walks)
 	  best_gwalks.json  best state (read_kinf_gwalks())
 	  best_vec.tsv      the amplicon bin a against every scored bin b: chr, start, end, x =
@@ -251,11 +252,11 @@ def run_amplicon(a, g, hic, folder, log):
 	def energy(v): return v[0]
 	os.makedirs(a.out, exist_ok=True)
 	tt = [op.as_term(t) for t in terms]
-	values = jax.jit(lambda b: [t.value(t.init(pr.kar(g, b))) for t in tt])
+	values = jax.jit(lambda wiring: [t.value(t.init(pr.kar(g, wiring))) for t in tt])
 	nw = sc.focus_weights(g, amp, a.focus_share)
-	f1 = jax.jit(lambda b: loss.value(loss.init(pr.kar(g, b))))
+	f1 = jax.jit(lambda wiring: loss.value(loss.init(pr.kar(g, wiring))))
 	rb = (load_init(g, a.init) if a.init else
-		np.asarray(pr.random_b(g, jax.random.PRNGKey(seed), 8 * C)))
+		np.asarray(pr.random_wirings(g, jax.random.PRNGKey(seed), 8 * C)))
 	ok = [i for i in range(len(rb)) if np.isfinite(f1(jnp.asarray(rb[i])))]
 	log(f'{"given" if a.init else "random"} starts finite {len(ok)} of {len(rb)}')
 	if len(ok) < C:
@@ -263,7 +264,7 @@ def run_amplicon(a, g, hic, folder, log):
 	init = [rb[i] for i in ok[:C]]
 	r = op.optimize(g, terms, energy=energy, T=1.0, chains=C, steps=a.steps, block=a.block,
 		seed=seed, init=init, history_every=1, log=log, node_weights=nw, reinit_every=0,
-		keep_b=bool(a.save_wirings))
+		keep_wirings=bool(a.save_wirings))
 	H = r['history']
 	# chains x steps (x centromeres), without the start; column-major, so R reads them directly
 	n = H['values'].shape[1]
@@ -277,7 +278,7 @@ def run_amplicon(a, g, hic, folder, log):
 	save('copies_per_walk', V[:, :, q:q + len(counts)].astype(np.uint16))
 	save('mean_g', V[:, :, q + len(counts)])
 	if a.save_wirings:
-		np.save(a.out + '/wirings.npy', r['b_trace'])
+		np.save(a.out + '/wirings.npy', r['wiring_trace'])
 	open(a.out + '/centromeres.txt', 'w').write('\n'.join(cen) + '\n')
 	def rows(q):
 		v = {c: H['values'][q, i] for i, c in enumerate(cols)}
@@ -286,9 +287,9 @@ def run_amplicon(a, g, hic, folder, log):
 	rows(slice(None)).to_csv(a.out + '/cold.tsv', sep='\t', index=False)
 	rows(H['step'] % 50 == 0).to_csv(a.out + '/all.tsv', sep='\t', index=False)
 	best = r['best']
-	wk, cy = pr.perms_to_walks(g, pr.perms_from_b(g, best['b']))
+	wk, cy = pr.perms_to_walks(g, pr.perms_from_wiring(g, best['wiring']))
 	pr.write_gwalks(a.out + '/best_gwalks.json', wk, cy)
-	kar = pr.kar(g, jnp.asarray(best['b']))
+	kar = pr.kar(g, jnp.asarray(best['wiring']))
 	bins = pd.read_csv(folder + '/bins.csv', dtype={'seqnames': str}).iloc[vector['bins']]
 	pd.DataFrame(dict(chr=bins.seqnames.values, start=bins.start.values, end=bins.end.values,
 		x=vector['X'], v=cov['v'][vector['bins']], obs=vector['Y'],
@@ -304,7 +305,7 @@ def run_amplicon(a, g, hic, folder, log):
 	summ = dict(mode='mcmc', loss=a.loss, theta=theta, tile=ab,
 		n_scored=int(scored['X'].size),
 		best_E=float(best['E']),
-		recomputed=[finite(float(x)) for x in values(jnp.asarray(best['b']))],
+		recomputed=[finite(float(x)) for x in values(jnp.asarray(best['wiring']))],
 		steps=r['summary']['steps'],
 		summary={k: (v if isinstance(v, plain) else str(v))
 			for k, v in r['summary'].items()})
@@ -312,23 +313,23 @@ def run_amplicon(a, g, hic, folder, log):
 	log(f'done: best {best["E"]:.6g}')
 
 def load_init(g, path):
-	"""warm-start wirings from a file: .npy = one b (1-D), a stack (2-D) or a run's wirings.npy
-	(3-D, chains x blocks x n: the last wiring of every chain); .json = gwalks.json
+	"""warm-start wirings from a file: .npy = one wiring (1-D), a stack (2-D) or a run's
+	wirings.npy (3-D, chains x blocks x n: the last wiring of every chain); .json = gwalks.json
 	({snode.ids, circular}) or topk.json (a list of them), converted with
 	problem.walks_to_perms."""
 	import numpy as np
 	import problem as pr
 	if path.endswith('.npy'):
-		b = np.load(path, mmap_mode='r')
-		if b.ndim == 3:
-			b = b[:, -1]
-		b = np.array(b, int)
-		return [b] if b.ndim == 1 else list(b)
+		wiring = np.load(path, mmap_mode='r')
+		if wiring.ndim == 3:
+			wiring = wiring[:, -1]
+		wiring = np.array(wiring, int)
+		return [wiring] if wiring.ndim == 1 else list(wiring)
 	x = json.load(open(path))
 	out = []
 	for k in (x if isinstance(x, list) else [x]):
 		try:
-			out.append(pr.b_from_perms(g,
+			out.append(pr.wiring_from_perms(g,
 				pr.walks_to_perms(g, [[int(v) for v in w] for w in k['snode.ids']],
 					[bool(c) for c in k['circular']])))
 		except (ValueError, AssertionError, KeyError) as e:

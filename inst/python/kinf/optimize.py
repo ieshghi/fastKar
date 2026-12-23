@@ -1,8 +1,8 @@
-"""MCMC of kinf: Metropolis chains at a fixed temperature over wirings b of a genome graph.
+"""MCMC of kinf: Metropolis chains at a fixed temperature over the wirings of a genome graph.
 
 A score is a Term(init, value, update) or a plain jittable f(kar) -> scalar (problem.py). Every
-score sees a Kar (b + walk structure, built once per proposal). optimize() below runs the chains;
-one_move() in _compiled() is a single proposal: swap, score, accept or reject.
+score sees a Kar (wiring + walk structure, built once per proposal). optimize() below runs the
+chains; one_move() in _compiled() is a single proposal: swap, score, accept or reject.
 """
 import time
 import numpy as np
@@ -33,12 +33,12 @@ _JIT = {}
 
 def _compiled(g, terms_in, energy, block, n_top, node_weights=None):
 	"""the jitted functions of a search, as a dict:
-	  start(b)            -> aux of every term
+	  start(wiring)       -> aux of every term
 	  run_block(S, key, T) -> (S, accepted moves, (energy, values) after every move)
 	  recompute(S)        -> (S with aux from scratch, energy, values)
 	plus terms, values_of(aux) and buffer_insert().
-	State S of a chain: b, aux; best_E, best_b, best_values (best state so far); top_E, top_b
-	(the n_top lowest distinct energies so far, unsorted; unused slots +inf)."""
+	State S of a chain: wiring, aux; best_E, best_wiring, best_values (best state so far);
+	top_E, top_wirings (the n_top lowest distinct energies so far, unsorted; unused slots +inf)."""
 	key = (id(g), tuple(map(id, terms_in)), id(energy), block, n_top, node_weights)
 	if key in _JIT:
 		return _JIT[key][0]
@@ -51,19 +51,19 @@ def _compiled(g, terms_in, energy, block, n_top, node_weights=None):
 	n_moves = jnp.asarray(np.bincount(g.move_node, minlength=n_nodes))
 	log_weights = None if node_weights is None else jnp.log(jnp.asarray(node_weights))
 
-	def buffer_insert(top_E, top_b, E, b):
-		"""put (E, b) in the place of the worst entry if it is better and its energy is
+	def buffer_insert(top_E, top_wirings, E, wiring):
+		"""put (E, wiring) in the place of the worst entry if it is better and its energy is
 		new"""
 		known = jnp.any(jnp.abs(top_E - E) <= 1e-9 * jnp.maximum(1.0, jnp.abs(E)))
 		worst = jnp.argmax(top_E)
 		insert = (E < top_E[worst]) & ~known
 		return (top_E.at[worst].set(jnp.where(insert, E, top_E[worst])),
-			top_b.at[worst].set(jnp.where(insert, b, top_b[worst])))
+			top_wirings.at[worst].set(jnp.where(insert, wiring, top_wirings[worst])))
 
 	def run_block(S, key, T):
 		def one_move(state, key):
-			(kar_old, aux_old, best_E, best_b, best_values, accepted,
-				top_E, top_b) = state
+			(kar_old, aux_old, best_E, best_wiring, best_values, accepted,
+				top_E, top_wirings) = state
 			key_node, key_move, key_accept = jax.random.split(key, 3)
 
 			# propose: a node, then two of its rows; swap what they are joined to
@@ -71,8 +71,8 @@ def _compiled(g, terms_in, energy, block, n_top, node_weights=None):
 				else jax.random.categorical(key_node, log_weights))
 			nth = jax.random.randint(key_move, (), 0, n_moves[node])
 			i, j = moves[first_move[node] + nth]
-			b = kar_old.b
-			kar_new = kar(g, b.at[i].set(b[j]).at[j].set(b[i]))
+			wiring = kar_old.wiring
+			kar_new = kar(g, wiring.at[i].set(wiring[j]).at[j].set(wiring[i]))
 
 			# score: every term updates its stored aux
 			aux_new = tuple(term.update(a, kar_old, kar_new, i, j)
@@ -91,27 +91,28 @@ def _compiled(g, terms_in, energy, block, n_top, node_weights=None):
 
 			better = E < best_E
 			best_E = jnp.where(better, E, best_E)
-			best_b = jnp.where(better, kar_now.b, best_b)
+			best_wiring = jnp.where(better, kar_now.wiring, best_wiring)
 			best_values = tuple(jnp.where(better, x, y)
 				for x, y in zip(values, best_values))
 			if n_top:
-				top_E, top_b = buffer_insert(top_E, top_b, E, kar_now.b)
-			state = (kar_now, aux, best_E, best_b, best_values, accepted + accept,
-				top_E, top_b)
+				top_E, top_wirings = buffer_insert(top_E, top_wirings, E,
+					kar_now.wiring)
+			state = (kar_now, aux, best_E, best_wiring, best_values, accepted + accept,
+				top_E, top_wirings)
 			return state, (E, jnp.stack(values))
-		state = (kar(g, S['b']), S['aux'], S['best_E'], S['best_b'], S['best_values'],
-			jnp.int32(0), S['top_E'], S['top_b'])
+		state = (kar(g, S['wiring']), S['aux'], S['best_E'], S['best_wiring'],
+			S['best_values'], jnp.int32(0), S['top_E'], S['top_wirings'])
 		state, every_move = jax.lax.scan(one_move, state, jax.random.split(key, block))
-		kar_now, aux, best_E, best_b, best_values, accepted, top_E, top_b = state
-		S = dict(b=kar_now.b, aux=aux, best_E=best_E, best_b=best_b,
-			best_values=best_values, top_E=top_E, top_b=top_b)
+		kar_now, aux, best_E, best_wiring, best_values, accepted, top_E, top_wirings = state
+		S = dict(wiring=kar_now.wiring, aux=aux, best_E=best_E, best_wiring=best_wiring,
+			best_values=best_values, top_E=top_E, top_wirings=top_wirings)
 		return S, accepted, every_move
 
-	def start(b):
-		return tuple(term.init(kar(g, b)) for term in terms)
+	def start(wiring):
+		return tuple(term.init(kar(g, wiring)) for term in terms)
 
 	def recompute(S):
-		aux = start(S['b'])
+		aux = start(S['wiring'])
 		values = values_of(aux)
 		return dict(S, aux=aux), energy(values), jnp.stack(values)
 
@@ -122,33 +123,34 @@ def _compiled(g, terms_in, energy, block, n_top, node_weights=None):
 
 
 def _starting_wirings(g, key, chains, init, init_random, log):
-	"""(chains, len(b)): the wirings of init round robin, the last init_random chains (without
-	init: all) random"""
-	b0 = pr.random_b(g, jax.random.fold_in(key, 999), chains)
+	"""(chains, length of a wiring): the wirings of init round robin, the last init_random
+	chains (without init: all) random"""
+	starts = pr.random_wirings(g, jax.random.fold_in(key, 999), chains)
 	if init is None:
-		return b0
-	given = [pr.check_b(g, b) for b in init]
+		return starts
+	given = [pr.check_wiring(g, wiring) for wiring in init]
 	n_given = max(chains - init_random, 0)
-	log(f'warm start: {n_given} chains from {len(given)} given wirings, '
-		f'{chains - n_given} random')
-	return jnp.stack([jnp.asarray(given[c % len(given)], b0.dtype) if c < n_given else b0[c]
-		for c in range(chains)])
+	if log:
+		log(f'warm start: {n_given} chains from {len(given)} given wirings, '
+			f'{chains - n_given} random')
+	return jnp.stack([jnp.asarray(given[c % len(given)], starts.dtype) if c < n_given
+		else starts[c] for c in range(chains)])
 
 
 def _nothing_to_search(fns, energy, chains, block):
 	"""optimize()'s result for a graph with a single wiring (no node with CN > 1)"""
-	b = np.zeros(0, int)
+	wiring = np.zeros(0, int)
 	values = [float(x) for x in fns['values_of'](fns['start'](jnp.zeros(0, int)))]
 	E = float(energy(values))
-	return dict(b=b[None, :], E=np.array([E]), values=np.array(values)[:, None],
-		best=dict(E=E, b=b, values=values), top=[(E, b)], history={}, trace={},
-		summary=dict(chains=chains, steps=0, block=block, best_E=E, n_var_nodes=0,
-			n_moves=0, wall_s=0.0))
+	return dict(wiring=wiring[None, :], E=np.array([E]), values=np.array(values)[:, None],
+		best=dict(E=E, wiring=wiring, values=values), top=[(E, wiring)],
+		history={}, trace={}, summary=dict(chains=chains, steps=0, block=block, best_E=E,
+			n_var_nodes=0, n_moves=0, wall_s=0.0))
 
 
 def optimize(g, terms, energy=None, T=1.0, chains=16, steps=20000, block=500, seed=0, init=None,
 	init_random=0, history_every=0, topk=1, log=print, node_weights=None, reinit_every=1,
-	keep_b=False):
+	keep_wirings=False):
 	"""Independent Metropolis chains over the wirings of g on energy(values), values = tuple of
 	the terms' values.
 	terms: Term or plain f(kar) -> scalar (jittable), or a list of them.
@@ -166,9 +168,10 @@ def optimize(g, terms, energy=None, T=1.0, chains=16, steps=20000, block=500, se
 	reinit_every: drift control: adding up changes accumulates rounding error, so every so many
 	  blocks every term is recomputed from scratch; 0: only after the last block (drift was 7e-9
 	  after ~1M moves). The largest |carried - recomputed| energy is summary['max_drift'].
-	keep_b: also return b_trace (chains, blocks, len(b)), every chain's wiring after each block.
-	Returns a dict: b (chains, n), E, values (terms, chains) = the final states; best (E, b,
-	values); top (list of (E, b): the best and the states kept by topk, see
+	keep_wirings: also return wiring_trace (chains, blocks, length of a wiring): every chain's
+	  wiring after each block.
+	Returns a dict: wiring (chains, n), E, values (terms, chains) = the final states; best (E,
+	wiring, values); top (list of (E, wiring): the best and the states kept by topk, see
 	problem.distinct_karyotypes); history (dict of arrays step, chain, E, values; chain by
 	chain, so reshape(chains, -1) gives chains x steps; step 0 = the start); trace (dict: steps,
 	best, cur (blocks, chains)); summary.
@@ -193,18 +196,19 @@ def optimize(g, terms, energy=None, T=1.0, chains=16, steps=20000, block=500, se
 
 	# starting states
 	key = jax.random.PRNGKey(seed)
-	b0 = _starting_wirings(g, key, chains, init, init_random, log)
-	def first_state(b):
-		aux = fns['start'](b)
+	starts = _starting_wirings(g, key, chains, init, init_random, log)
+	def first_state(wiring):
+		aux = fns['start'](wiring)
 		values = values_of(aux)
 		E = energy(values)
 		n = max(n_top, 1)
-		top_E, top_b = jnp.full(n, jnp.inf), jnp.zeros((n, ) + b.shape, b.dtype)
+		top_E = jnp.full(n, jnp.inf)
+		top_wirings = jnp.zeros((n, ) + wiring.shape, wiring.dtype)
 		if n_top:
-			top_E, top_b = fns['buffer_insert'](top_E, top_b, E, b)
-		return dict(b=b, aux=aux, best_E=E, best_b=b, best_values=values, top_E=top_E,
-			top_b=top_b)
-	states = [first_state(b0[c]) for c in range(chains)]
+			top_E, top_wirings = fns['buffer_insert'](top_E, top_wirings, E, wiring)
+		return dict(wiring=wiring, aux=aux, best_E=E, best_wiring=wiring,
+			best_values=values, top_E=top_E, top_wirings=top_wirings)
+	states = [first_state(starts[c]) for c in range(chains)]
 	E = np.array([float(s['best_E']) for s in states])
 	if not np.all(np.isfinite(E)):
 		raise ValueError(f'{int(np.sum(~np.isfinite(E)))} of {chains} starting wirings '
@@ -222,8 +226,8 @@ def optimize(g, terms, energy=None, T=1.0, chains=16, steps=20000, block=500, se
 		history_values = np.empty((chains, len(history_step), len(terms_in)))
 		history_E[:, 0] = E
 		history_values[:, 0] = [[float(x) for x in s['best_values']] for s in states]
-	if keep_b:
-		b_trace = np.empty((chains, n_blocks, b0.shape[1]),
+	if keep_wirings:
+		wiring_trace = np.empty((chains, n_blocks, starts.shape[1]),
 			np.uint16 if 2 * g.nu <= 65536 else np.int32)
 	trace_steps, trace_best, trace_current = [], [], []
 	max_drift = 0.0
@@ -240,8 +244,8 @@ def optimize(g, terms, energy=None, T=1.0, chains=16, steps=20000, block=500, se
 			n_accepted[c] += float(accepted)
 			move_E = np.asarray(move_E)
 			E[c] = move_E[-1]
-			if keep_b:
-				b_trace[c, blk] = np.asarray(states[c]['b'])
+			if keep_wirings:
+				wiring_trace[c, blk] = np.asarray(states[c]['wiring'])
 			if kept is not None:
 				columns = slice(1 + blk * n_kept, 1 + (blk + 1) * n_kept)
 				history_E[c, columns] = move_E[kept]
@@ -269,12 +273,12 @@ def optimize(g, terms, energy=None, T=1.0, chains=16, steps=20000, block=500, se
 	wall = time.time() - started
 
 	winner = states[int(np.argmin([float(s['best_E']) for s in states]))]
-	best = dict(E=float(winner['best_E']), b=np.asarray(winner['best_b']),
+	best = dict(E=float(winner['best_E']), wiring=np.asarray(winner['best_wiring']),
 		values=[float(x) for x in winner['best_values']])
-	top = [(best['E'], best['b'])]
+	top = [(best['E'], best['wiring'])]
 	if n_top:
-		top += sorted(((float(e), np.asarray(b)) for s in states
-			for e, b in zip(s['top_E'], s['top_b']) if np.isfinite(e)),
+		top += sorted(((float(e), np.asarray(wiring)) for s in states
+			for e, wiring in zip(s['top_E'], s['top_wirings']) if np.isfinite(e)),
 			key=lambda t: t[0])
 	history = {}
 	if kept is not None:
@@ -286,9 +290,9 @@ def optimize(g, terms, energy=None, T=1.0, chains=16, steps=20000, block=500, se
 		acc_rate=(n_accepted / (n_blocks * block)).tolist(),
 		wall_s=wall, ms_per_proposal=wall / (n_blocks * block * chains) * 1e3,
 		reinit_every=reinit_every, max_drift=max_drift, T=T)
-	result = dict(b=np.stack([np.asarray(s['b']) for s in states]), E=E,
+	result = dict(wiring=np.stack([np.asarray(s['wiring']) for s in states]), E=E,
 		values=np.array([[float(x) for x in values_of(s['aux'])] for s in states]).T,
 		best=best, top=top, history=history,
 		trace=dict(steps=np.array(trace_steps), best=np.array(trace_best),
 			cur=np.array(trace_current)), summary=summary)
-	return dict(result, b_trace=b_trace) if keep_b else result
+	return dict(result, wiring_trace=wiring_trace) if keep_wirings else result

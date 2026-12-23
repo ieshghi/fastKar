@@ -25,11 +25,11 @@ r = op.optimize(g, [nl], T=1.0, chains=4, steps=200, block=50, seed=1, topk=3,
 top = [t['E'] for t in pr.distinct_karyotypes(g, r['top'], 3)]
 check('frozen search: best NLL, best b, top-3',
 	np.isclose(r['best']['E'], R['best_nll'], rtol=1e-10, atol=0)
-	and (r['best']['b'] == np.array(R['best_b'])).all() and np.allclose(top, R['topk_nll'],
+	and (r['best']['wiring'] == np.array(R['best_wiring'])).all() and np.allclose(top, R['topk_nll'],
 		rtol=1e-10, atol=0))
 
 # 2. incremental vs full NLL after 300 random moves
-b = pr.random_b(g, jax.random.PRNGKey(5), 1)[0]
+b = pr.random_wirings(g, jax.random.PRNGKey(5), 1)[0]
 aux = nl.init(op.kar(g, b))
 ko = op.kar(g, b)
 rng = np.random.default_rng(0)
@@ -46,11 +46,11 @@ check(f'incremental NLL after 300 moves (rel {abs(full-inc)/abs(full):.1e})',
 	abs(full - inc) <= 1e-8 * abs(full))
 
 # 3. scores
-bs = pr.random_b(g, jax.random.PRNGKey(7), 10)
+bs = pr.random_wirings(g, jax.random.PRNGKey(7), 10)
 fw, fc = jax.jit(sc.n_walks(g)), jax.jit(sc.n_circular(g))
 ok1 = ok2 = True
 for b in bs:
-	wk, circ = pr.perms_to_walks(g, pr.perms_from_b(g, b))
+	wk, circ = pr.perms_to_walks(g, pr.perms_from_wiring(g, b))
 	k = op.kar(g, b)
 	ok1 &= int(fw(k)) == len(wk)
 	ok2 &= int(fc(k)) == int(sum(circ))

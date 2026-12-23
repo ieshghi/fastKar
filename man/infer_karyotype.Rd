@@ -100,7 +100,7 @@ is cummin over chains.}
 
 \item{init}{warm start (e.g. a fine-resolution run from a coarse one on the same graph and target
 region): a previous infer_karyotype() result or kinf_job (its top-k karyotypes if it has them,
-else its best), a path to a best_b.npy / gwalks.json / topk.json, or a gWalk on gg. Chains take
+else its best), a path to a best_wiring.npy / gwalks.json / topk.json, or a gWalk on gg. Chains take
 these wirings in order (round robin).}
 
 \item{init_random}{with init: leave this many chains on random starts (a control).}

@@ -18,12 +18,12 @@ old = json.load(open(os.path.join(here, 'regression.json')))
 g = pr.Graph.load(folder)
 h = pr.HiC.load(folder, g)
 sn, circ = pr.read_gwalks(folder + '/truth_gwalks.json')
-out = dict(truth_nll=float(pr.nll(g, h, pr.b_from_perms(g, pr.walks_to_perms(g, sn, circ)),
+out = dict(truth_nll=float(pr.nll(g, h, pr.wiring_from_perms(g, pr.walks_to_perms(g, sn, circ)),
 	conserve=False)))
-bs = pr.random_b(g, jax.random.PRNGKey(0), 10)
+bs = pr.random_wirings(g, jax.random.PRNGKey(0), 10)
 kars = []
 for b in bs:
-	w, c = pr.perms_to_walks(g, pr.perms_from_b(g, b))
+	w, c = pr.perms_to_walks(g, pr.perms_from_wiring(g, b))
 	kars.append(sorted([list(map(int, k[1])), bool(k[0])] for k in (pr.canonical(a, cc) for a,
 		cc in zip(w, c))))
 out.update(b=[[int(x) for x in b] for b in bs],
@@ -52,11 +52,11 @@ r = op.optimize(g, [T], T=1.0, chains=4, steps=200, block=50, seed=1, topk=3,
 out['search_selftest'] = dict(note='plain MCMC on selftest: T 1, '
 	'chains 4, steps 200, block 50, seed 1, topk 3',
 	best_nll=float(r['best']['E']),
-	best_b=[int(x) for x in r['best']['b']],
+	best_wiring=[int(x) for x in r['best']['wiring']],
 	topk_nll=[float(t['E']) for t in pr.distinct_karyotypes(g, r['top'], 3)])
 assert out['moves'] == old['moves'] and out['b'] == old['b'], \
 	'wirings or moves differ from the previous freeze'
 json.dump(out, open(os.path.join(here, 'regression.json'), 'w'))
 print('truth', out['truth_nll'], '(was', old['truth_nll'], ')',
-	'search best', out['search_selftest']['best_nll'], 'best_b same as before',
-	out['search_selftest']['best_b'] == old['search_selftest']['best_b'])
+	'search best', out['search_selftest']['best_nll'], 'best wiring same as before',
+	out['search_selftest']['best_wiring'] == old['search_selftest']['best_wiring'])

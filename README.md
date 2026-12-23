@@ -189,7 +189,7 @@ fit$trace     # best NLL per block of proposals
 ```
 
 Coarse-to-fine: `infer_karyotype(..., pix.size = 2.5e5, init = fit_1mb)` warm-starts the chains from a previous
-run on the same graph and target region (its top-k karyotypes if it has them), or from a gWalk / `best_b.npy` /
+run on the same graph and target region (its top-k karyotypes if it has them), or from a gWalk / `best_wiring.npy` /
 `gwalks.json`; `init_random = n` keeps n chains on random starts as a control. `history_every = n` records every
 chain's NLL every n proposals (`fit$history`) for convergence plots.
 

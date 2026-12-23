@@ -479,7 +479,7 @@ prep_data_for_py = function(gg, gm, depth, pix.size=1e5, target_region=NULL, wri
 # k-th junction copy at a node side takes the k-th copy of that half (all n1 ends first, then all
 # n2 ends). Copies left over are walk ends.
 # gg.to.wiring() is not used here: it hands out the copies in another order, and wirings saved by
-# earlier runs (best_b.npy, wirings.npy) would then silently mean other karyotypes.
+# earlier runs (best_wiring.npy, wirings.npy) would then silently mean other karyotypes.
 .junction_copies = function(gg, halves){
 	# a graph without junctions (e.g. diploid) has an edge table without these columns
 	if (!length(gg$edges))
@@ -701,7 +701,7 @@ prep_data_for_py = function(gg, gm, depth, pix.size=1e5, target_region=NULL, wri
 #'   is cummin over chains.
 #' @param init warm start (e.g. a fine-resolution run from a coarse one on the same graph and target
 #'   region): a previous infer_karyotype() result or kinf_job (its top-k karyotypes if it has them,
-#'   else its best), a path to a best_b.npy / gwalks.json / topk.json, or a gWalk on gg. Chains take
+#'   else its best), a path to a best_wiring.npy / gwalks.json / topk.json, or a gWalk on gg. Chains take
 #'   these wirings in order (round robin).
 #' @param init_random with init: leave this many chains on random starts (a control).
 #' @param conserve background model (as forward_simulate(conserve =)); default
