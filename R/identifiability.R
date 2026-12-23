@@ -16,7 +16,7 @@
 ## footprint's total size, at least footprint_buffer_min. Hi-C pixels are sized for about
 ## hic_binsperft bins across the region.
 identifiability_context = function(graph, footprint = NULL, wholegenome = NULL,
-	hic_binsperft = 100, footprint_buffer_fraction = 1/5, footprint_buffer_min = 1e4){
+	hic_binsperft = 300, footprint_buffer_fraction = 1/5, footprint_buffer_min = 1e4){
 	if (is.null(footprint)) footprint = graph$footprint
 	if (!is.null(wholegenome)) footprint = footprint %&% wholegenome
 	stopifnot(is.finite(footprint_buffer_fraction), footprint_buffer_fraction >= 0,
@@ -133,8 +133,9 @@ local_hic_nll_matrix = function(kars, ctx, n_obs = 100, depth = 10, theta = 2, m
 
 ## Long reads: NLL of n_obs sets of reads of length readL from the truth (kars[[1]]) under every
 ## candidate, as an n_obs x length(kars) matrix. A read is the "word" of region nodes it covers;
-## reads that cover none (the empty word) say nothing about the event and are left out. The number
-## of reads per set (attribute n_reads) gives the requested depth over the region.
+## reads that cover none (the empty word) say nothing about the event and are left out. Each
+## candidate's probabilities add up to 1 over the reads that do cover some. The number of reads per
+## set (attribute n_reads) gives the requested depth over the region.
 local_longread_nll_matrix = function(kars, ctx, readL, n_obs = 100, depth = 10, background = 1e-10){
 	word_prob = do.call(cbind, longread_probdist(kars, readL, background = background,
 		use.nodes = ctx$use.nodes))

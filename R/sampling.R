@@ -2,7 +2,6 @@
 #' @importFrom Rcpp sourceCpp
 NULL
 
-library(data.table)
 #goes from a ggraph to a "wiring", which gives all the internal edges of the graph (going from left
 #side of a node to right side) along with the loose node ids and a reference data table with the new
 #node ids (all copies of each node are de-duplicated)

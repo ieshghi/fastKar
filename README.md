@@ -234,6 +234,6 @@ drivers (benchmark exports, search with a known truth, delta-NLL and walk-distan
   `prep_data_for_py`)
 * `R/tests.R` — synthetic graph constructors (`make_threeway_repdup`, `gimme_bfb`, `makerepdup`)
 * `tests/testthat/` — regression and correctness tests
-  (run against the latest gGnome master, i.e. `devtools::load_all('~/git/gGnome')` as `~/.Rprofile` does by
-  default; not under `NO_DEV_GGNOME=1`, whose older installed gGnome emits extra data.table selfref warnings)
+  (they need only the installed package and current versions of its dependencies, no personal R setup:
+  `R CMD INSTALL . && cd tests && R_PROFILE_USER=/dev/null Rscript testthat.R`)
 * `bench/` — benchmark harness and history (drop real `gGraph` `.rds` files in `bench/graphs/`)

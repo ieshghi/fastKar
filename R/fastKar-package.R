@@ -20,15 +20,17 @@ NULL
 ## ...) mask base functions, as they do when GenomicRanges is attached. %&% is
 ## gGnome's (the gUtils generic with the gGraph/gWalk/gNode methods), so
 ## gGraph %&% GRanges dispatches as when gGnome is attached last.
+## GenomicRanges and gUtils are in Depends, i.e. attached with fastKar, because skitools and GxG
+## call some of their functions without importing them.
 #' @import BiocGenerics
-#' @importFrom S4Vectors mcols
-#' @importFrom IRanges IRanges
+#' @importFrom S4Vectors mcols queryHits subjectHits
+#' @importFrom IRanges IRanges countOverlaps findOverlaps overlapsAny pintersect
 #' @importFrom GenomicRanges GRanges GRangesList seqnames reduce
 #' @importFrom GenomeInfoDb seqlengths
 #' @importFrom data.table CJ as.data.table copy dcast first foverlaps fread is.data.table
 #' @importFrom data.table merge.data.table rbindlist set setDT setattr setkey setkeyv setnames
 #' setorder
-#' @importFrom data.table shift uniqueN
+#' @importFrom data.table rowid shift tstrsplit uniqueN
 #' @importFrom gUtils %O% %Q% %^% dt2gr gr.chr gr.end gr.findoverlaps gr.merge gr.nochr gr.start
 #' @importFrom gUtils gr.stripstrand gr.tile gr2dt hg_seqlengths parse.gr si2gr streduce
 #' @importFrom gGnome %&% balance embedloops gG gW
