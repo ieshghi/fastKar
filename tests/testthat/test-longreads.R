@@ -495,12 +495,13 @@ test_that("map_reads gives words per read", {
 	expect_equal(mr$snodes$r2, c(-3, -2))
 })
 
-toy_scoring = function(extra.words = NULL) {
+toy_scoring = function(extra.words = NULL,
+	# "7|2|3" uses the ALT junction
+	words = list(a = "7|2|3", b = "1|2|3", c = "6|7|8")) {
 	fine = toy_fine_graph()
 	kars = quiet(sample_kars(fine, n = 20, seed = 1))
 	rl = setNames(c(1.5e6, 2e6, 1e6), c("r1", "r2", "r3"))
-	# "7|2|3" uses the ALT junction
-	words = c(list(a = "7|2|3", b = "1|2|3", c = "6|7|8"), extra.words)
+	words = c(words, extra.words)
 	pd = quiet(kar_probdists(kars, readLs = rl, obs_words = unlist(words), minsize = 0,
 		mc.cores = 1))
 	list(fine = fine, kars = kars, rl = rl, words = words, pd = pd)
@@ -534,8 +535,8 @@ test_that("kar_probdists + score_kars: normalized, aligned, deterministic", {
 })
 
 ## ---- compare_kars_data (seed) / build_events (mc.events) on synthetic stores ----
-toy_store = function(dir, extra.words = NULL) {
-	s = toy_scoring(extra.words)
+toy_store = function(dir, extra.words = NULL, ...) {
+	s = toy_scoring(extra.words, ...)
 	mr = quiet(map_reads(toy_reads_gw(), s$fine))
 	mr$words = s$words  # words incl. one that uses the ALT junction
 	sc = score_kars(s$pd, mr$words, "P", 1L)
@@ -591,6 +592,27 @@ test_that("compare_kars_data: N.mapped counts reads whose word kar a or b produc
 	r = quiet(compare_kars_data("P", 1L, prdt, OUTDIR = d, NSAMP = 20, seed = 1))
 	expect_identical(r$N.mapped, 3L)
 	expect_identical(r$N.mapped, ll$observed[1] - ll$unmapped[1])
+})
+
+test_that("compare_kars_data: N.mapped ignores reads that only a third karyotype produces", {
+	skip_if_no_loosefix()
+	d = withr::local_tempdir()
+	## three sampled karyotypes: 3 reads fit kar_1 only, 1 fits kar_3 only, 1 fits all three, 1 none
+	words = list(w1 = "7|2|3|6", w2 = "7|2|3|6", w3 = "7|2|3|6", w4 = "3|6|7|2", w5 = "1|2|3",
+		w6 = "999|998")
+	prdt = toy_store(d, words = words)
+	pl = readRDS(prdt$probdists)$plist
+	expect_length(pl, 3)
+	made = vapply(pl, function(p) p[c("7|2|3|6", "3|6|7|2", "1|2|3", "999|998")] > 1e-12,
+		logical(4))
+	expect_identical(unname(made), cbind(c(TRUE, FALSE, TRUE, FALSE),
+		c(FALSE, FALSE, TRUE, FALSE), c(FALSE, TRUE, TRUE, FALSE)))
+	ll = data.table::fread(prdt$loglik)
+	r = quiet(compare_kars_data("P", 1L, prdt, OUTDIR = d, NSAMP = 20, seed = 1))
+	expect_setequal(c(r$kar.a, r$kar.b), c("kar_1", "kar_2"))
+	expect_identical(r$N.mapped, 4L)
+	## observed - unmapped would also count the read that only kar_3 produces
+	expect_identical(ll$observed[1] - ll$unmapped[1], 5L)
 })
 
 test_that("build_events(mc.events=) keeps the input order and matches the sequential result", {
