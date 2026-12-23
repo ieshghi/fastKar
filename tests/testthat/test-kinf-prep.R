@@ -57,11 +57,9 @@ test_that('truth_gwalks.json round-trips through read_kinf_gwalks', {
 	}
 })
 
-test_that('infer_karyotype rejects purity < 1 and unbalanced graphs', {
+test_that('.kinf_check_graph rejects unbalanced graphs', {
 	skip_if_no_loosefix()
 	x = kinf_toy()
-	expect_error(infer_karyotype(x$gg, x$gm, depth = 10, purity = 0.8, python = '/bin/true'),
-		'purity')
 	bad = x$gg$copy
 	bad$edges$mark(cn = bad$edges$dt$cn + 5L)
 	expect_error(opt('.kinf_check_graph')(bad), 'not balanced')
@@ -102,4 +100,16 @@ test_that(paste0('allelic graphs (nodes sharing coordinates): one tile per locus
 	te = data.table::fread(file.path(d, 'truth_expected.csv'))
 	expect_equal(sum(te$value), sum(rebin_matrix(gm, out$bins %>% dt2gr)$dat$value),
 		tolerance = 1e-10)
+})
+
+test_that('a warm start from a gWalk lists every copy of a walk', {
+	x = kinf_toy()
+	n = length(x$truth)
+	walks = gW(graph = x$gg, snode.id = x$truth$snode.id, circular = x$truth$circular,
+		meta = data.table::data.table(cn = rep(2L, n)))
+	dir = tempfile('kinf_init_')
+	dir.create(dir)
+	written = read_kinf_gwalks(opt('.kinf_init_file')(walks, dir))
+	expect_equal(written$snode.id, lapply(x$truth$snode.id, as.integer)[rep(seq_len(n), each = 2)])
+	expect_equal(written$circular, rep(as.logical(x$truth$circular), each = 2))
 })

@@ -119,8 +119,8 @@ infer_topology = function(gg, hic, gene, footprint, workdir, out = file.path(wor
 	target = reduce(GRanges(bins$chr, IRanges(bins$start, bins$end))[used])
 	h = .kinf_read_hic(key$hic, gg, 1e6, target, verbose = verbose,
 		conserve = TRUE)
-	invisible(prep_data_for_py(gg, h$hic, depth = h$depth, purity = 1, pix.size = 1e6,
-		target_region = target, write.to.folder = paste0(pdir, '/'), mask = key$mask,
+	invisible(prep_data_for_py(gg, h$hic, depth = h$depth, pix.size = 1e6,
+		target_region = target, write.to.folder = pdir, mask = key$mask,
 		conserve = TRUE, alpha = h$alpha))
 	pb = fread(file.path(pdir, 'bins.csv'), colClasses = list(character = 'seqnames'))
 	pb = pb[, .(chr = sub('^chr', '', seqnames), start, end, keep = as.logical(keep))]

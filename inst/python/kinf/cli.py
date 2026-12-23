@@ -1,8 +1,8 @@
 """Command-line entry point: infer a karyotype (wiring of a genome graph) from Hi-C by search on the
 exact NLL.
 
-Input: a problem folder written by R/prep_data_for_py.R (or from R, use infer_karyotype() in
-R/infer_karyotype.R, which writes the folder, calls this script and reads the result back as a
+Input: a problem folder written by prep_data_for_py() in R/inference.R (or from R, use
+infer_karyotype() in the same file, which writes the folder, calls this script and reads the result back as a
 gWalk). Output (OUT): gwalks.json (best karyotype: signed snode ids on the gGraph passed to
 prep_data_for_py, circular flags; read in R with read_kinf_gwalks()), summary.json, trace.tsv (best
 and every chain's NLL per block), best_b.npy; with --topk K > 1 also topk.json (the K best distinct

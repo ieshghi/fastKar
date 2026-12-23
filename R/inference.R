@@ -94,6 +94,9 @@ kinf_available = function(python = NULL){
 	utils::modifyList(def, as.list(slurm))
 }
 
+# folders that exist only on this machine, so Slurm jobs elsewhere cannot see them
+.is_node_local = function(path) grepl('^(/tmp|/var/tmp|/dev/shm)', path)
+
 .kinf_fstype = function(path){
 	d = path
 	while (!dir.exists(d) && d != dirname(d)) d = dirname(d)
@@ -133,7 +136,7 @@ install_kinf = function(envdir = NULL, build = c('auto', 'cuda12', 'cpu'), pytho
 	dir.create(envdir, recursive = TRUE, showWarnings = FALSE)
 	envdir = normalizePath(envdir)
 	fs = .kinf_fstype(envdir)
-	if (grepl('^(/tmp|/var/tmp|/dev/shm)', envdir) || fs %in% c('tmpfs', 'ramfs'))
+	if (.is_node_local(envdir) || fs %in% c('tmpfs', 'ramfs'))
 		warning('envdir ', envdir, ' looks node-local (', fs,
 			'); Slurm jobs on other nodes will not see it')
 	sys = Sys.info()
@@ -189,11 +192,9 @@ install_kinf = function(envdir = NULL, build = c('auto', 'cuda12', 'cpu'), pytho
 			c('-i', shQuote(vpy), '-c', shQuote('import sys')), stdout = FALSE,
 			stderr = FALSE))
 		if (!identical(as.integer(bare), 0L))
-			warning(vpy,
-				' does not start in an empty environment ',
-				'(it needs a module or LD_LIBRARY_PATH): ',
-				'Slurm jobs ',
-				'must load the same module. uv = TRUE avoids this.')
+			warning(vpy, ' does not start in an empty environment ',
+				'(it needs a module or LD_LIBRARY_PATH): Slurm jobs must load the ',
+				'same module. uv = TRUE avoids this.')
 	}
 
 	cfg = kinf_config()
@@ -330,19 +331,18 @@ kinf_check = function(python = NULL, backend = c('local', 'slurm'),
 # read an .mcool on gr at resolution res, in gr's chromosome naming: the mcool and the graph often
 # differ ('chr1' vs '1')
 .kinf_cooler = function(path, res, gr){
-	mc = any(grepl('^chr',
-		rhdf5::h5read(path, paste0('/resolutions/', as.integer(res), '/chroms'))$name))
-	tc = any(grepl('^chr', as.character(GenomicRanges::seqnames(gr))))
-	if (mc == tc) return(cooler(path, res = res, gr = gr))
-	gm = cooler(path, res = res, gr = if (mc) gr.chr(gr) else gr.nochr(gr))
-	gM(if (mc) gr.nochr(gm$gr) else gr.chr(gm$gr), gm$dat)
+	map_chr = hic_is_chr(path)
+	graph_chr = any(grepl('^chr', as.character(GenomicRanges::seqnames(gr))))
+	if (map_chr == graph_chr) return(cooler(path, res = res, gr = gr))
+	map = cooler(path, res = res, gr = if (map_chr) gr.chr(gr) else gr.nochr(gr))
+	gM(if (map_chr) gr.nochr(map$gr) else gr.chr(map$gr), map$dat)
 }
 
-# observed map, depth and background model for kinf: an .mcool path is read at the finest resolution
-# <= pix.size on target_region. conserve: alpha and depth from estimate.alpha() where NULL (alpha
-# given, depth NULL: depth at that alpha; depth given, alpha NULL: alpha_gm12878). conserve = FALSE:
-# depth from estimate.depthratio(). A gMatrix needs depth. Returns list(hic, depth, alpha (NULL with
-# conserve = FALSE))
+# observed map, depth and background model for kinf, as list(hic, depth, alpha). An .mcool path is
+# read at the finest resolution <= pix.size on target_region; a gMatrix needs depth.
+#   conserve = TRUE:  alpha and depth from estimate.alpha() where NULL (alpha given, depth NULL:
+#                     depth at that alpha; depth given, alpha NULL: alpha_gm12878)
+#   conserve = FALSE: depth from estimate.depthratio(), the only use of ploidy; alpha is NULL
 .kinf_read_hic = function(hic, gg, pix.size, target_region, depth = NULL, ploidy = 2,
 	verbose = TRUE,
 	conserve = getOption('fastKar.conserve', TRUE), alpha = getOption('fastKar.alpha', NULL)){
@@ -351,7 +351,7 @@ kinf_check = function(python = NULL, backend = c('local', 'slurm'),
 	if (!is.null(alpha)) alpha = .check_alpha(alpha)
 	if (is.character(hic)){
 		if (tools::file_ext(hic) != 'mcool') stop('hic: give a gMatrix or an .mcool path')
-		avail = as.integer(names(rhdf5::h5read(hic, '/resolutions')))
+		avail = hic_res(hic)
 		if (!any(avail <= pix.size))
 			stop('no mcool resolution <= pix.size (available: ',
 				paste(sort(avail), collapse = ', '), ')')
@@ -359,9 +359,9 @@ kinf_check = function(python = NULL, backend = c('local', 'slurm'),
 		if (verbose) message('reading ', hic, ' at ', res, ' bp')
 		if (is.null(depth)){
 			if (conserve){
-				e = estimate.alpha(hic, gg = gg, alpha = alpha)
-				depth = e$depth
-				alpha = e$alpha
+				fit = estimate.alpha(hic, gg = gg, alpha = alpha)
+				depth = fit$depth
+				alpha = fit$alpha
 			} else {
 				depth = as.numeric(estimate.depthratio(hic, gg = gg,
 					ploidy = ploidy))
@@ -377,25 +377,35 @@ kinf_check = function(python = NULL, backend = c('local', 'slurm'),
 
 #' Export a gGraph + Hi-C map as a problem folder for the Python karyotype search (kinf)
 #'
-#' Splits every node of gg into a left and a right half, gives each copy of each half-node its
-#' own id, fixes the junction copies to half-node copies, tiles the data bins at pix.size and at
-#' node boundaries (the tiles forward_simulate() uses; each tile copy sits on the half-node copy
-#' containing its centre), and rebins the observed map onto the data bins with rebin_matrix()
-#' (count-conserving). Nodes outside the target are wired like the others but get no tiles: they
-#' enter the fit only through the walk distances between target tiles. The only free
-#' choice left is, at each node with CN > 1, which left-half copy continues into which right-half
-#' copy. Used by infer_karyotype(); the folder is read by inst/python/kinf/problem.py (Graph.load,
+#' A karyotype is a way of joining up the copies of the graph's nodes. The export fixes everything
+#' that is the same for all karyotypes, and leaves the search one kind of choice:
+#'   1. every node is cut into a left and a right half, and every copy of each half gets its own id
+#'      (.half_node_copies());
+#'   2. every junction copy is attached to two of these ids (.junction_copies()). Copies of a node
+#'      are interchangeable, so which ones it gets does not matter;
+#'   3. what is left open is, inside every node with CN > 1, which left half continues into which
+#'      right half. A move of the search swaps two of these connections.
+#' For example, a node with CN 2, reached on the left by junctions a and b and left on the right by
+#' c and d, has the halves L1 (a), L2 (b), R1 (c), R2 (d). Joining L1-R1 and L2-R2 gives the walks
+#' a-c and b-d; swapping gives a-d and b-c.
+#'
+#' The expected map is simulated on tiles, which are the data bins cut at pix.size and at node
+#' boundaries (the tiles forward_simulate() uses). Every copy of a tile sits on one half-node copy
+#' (.tile_copies()). Its distance to the ends of that half never changes, so a swap only changes how
+#' far apart the halves are. Nodes outside the target are wired like the others but get no tiles:
+#' they matter only through the distances between target tiles.
+#'
+#' Used by infer_karyotype(); the folder is read by inst/python/kinf/problem.py (Graph.load,
 #' HiC.load).
 #'
 #' @param gg gGraph with node and junction copy numbers (cn).
 #' @param gm gMatrix of observed counts.
 #' @param depth Hi-C depth (fastKar convention).
-#' @param purity only 1 is supported by the Python model.
 #' @param pix.size simulation tile size (bp); tiles are cut inside the data bins, which are what is
 #'   scored.
 #' @param target_region GRanges of the Hi-C fit region; the data bins of gm overlapping it are
 #'   scored (bins.csv). Default gg$footprint. Nodes outside it are still wired.
-#' @param write.to.folder folder path ending in '/'; NULL: return the tables only.
+#' @param write.to.folder folder to write to; NULL: return the tables only.
 #' @param mask reference mask for the bins' keep column (kept_bins(): less than half masked; kinf
 #'   scores only pixels between kept bins); NULL = the shipped mask of gg's build, GRanges / .rds
 #'   path, or FALSE (every bin kept)
@@ -407,178 +417,135 @@ kinf_check = function(python = NULL, backend = c('local', 'slurm'),
 #'   written to conserve.csv for kinf's conserved background (its --conserve 0 ignores it)
 #' @return named list of the exported tables (conserve.csv: alpha, and the genome outside the
 #'   graph's nodes, cis_out and G_out)
-prep_data_for_py <- function(gg, gm, depth, purity=1, pix.size=1e5, target_region=NULL,
-	write.to.folder=NULL, truth=NULL, mask=NULL,
-	conserve=getOption('fastKar.conserve', TRUE),
+prep_data_for_py = function(gg, gm, depth, pix.size=1e5, target_region=NULL, write.to.folder=NULL,
+	truth=NULL, mask=NULL, conserve=getOption('fastKar.conserve', TRUE),
 	alpha=getOption('fastKar.alpha', alpha_gm12878)){
 	alpha = .check_alpha(alpha, conserve)
-	if (is.null(target_region)){
-		target_region = gg$footprint
+	if (is.null(target_region)) target_region = gg$footprint
+
+	halves = .half_node_copies(gg)
+	# the starting wiring: k-th left copy of a node to its k-th right copy
+	inner = halves[side == 'left', .(node_id, left = unique.id)]
+	inner[, right := halves[side == 'right', unique.id]]
+	inner[, copies := .N, by = node_id]
+
+	bins = .data_bins(gm, target_region, mask, gg)
+	tiles = .simulation_tiles(bins, gg, pix.size)
+	tables = list(
+		tiled_target = unique(tiles[, .(seqnames, start, end, width, bin.id)]),
+		dedup_tiles = .tile_copies(tiles, halves),
+		nodes = halves[, .(node_id, side, unique.id, width)],
+		internal_edges = inner,
+		external_edges = .junction_copies(gg, halves),
+		bins = gr2dt(bins),
+		gm_dat = rebin_matrix(gm, bins)$dat,  # counts as they are; i, j index bins
+		depth = depth,
+		purity = 1,  # kinf models pure tumor samples only
+		conserve = .kinf_conserve_table(gg, alpha))
+	if (is.null(write.to.folder)) return(tables)
+
+	folder = sub('/+$', '', write.to.folder)
+	for (name in names(tables))
+		write.csv(tables[[name]], file.path(folder, paste0(name, '.csv')))
+	if (!is.null(truth)){
+		# simulated on the tiles above (on allelic graphs one tile per h1/h2 node, both
+		# counted); tiles nest in bins, so rebinning is an exact sum
+		expected = forward_simulate(truth, target_region=bins, pix.size=pix.size,
+			depth=depth, conserve=conserve, alpha=alpha)
+		expected = rebin_matrix(expected, bins)$dat[, .(i, j, value)]
+		write.csv(expected, file.path(folder, 'truth_expected.csv'), row.names=FALSE)
+		.write_walks_json(truth, file.path(folder, 'truth_gwalks.json'))
 	}
-	#pull data from graph
-	nodesdt = gg$nodes$dt[, .(start, end, seqnames, snode.id, cn)]
-	nodesgr = gg$nodes$gr
-	# a graph with no junctions (e.g. diploid, one node per chromosome) has an edge table
-	# without cn / type columns
-	if (length(gg$edges) == 0){
-		edgesdt = data.table(cn=integer(0), n1=integer(0), n2=integer(0),
-			n1.side=integer(0), n2.side=integer(0), type=character(0))
-	} else {
-		if (!('cn' %in% names(gg$edges$dt))){
-			stop('prep_data_for_py: graph edges have no cn')
-		}
-		edgesdt = gg$edges$dt[, .(cn, n1, n2, n1.side, n2.side, type)]
-	}
+	tables
+}
 
-	#every node of the graph is wired (walks through nodes outside the target set the distances
-	#between target tiles), but only the target is tiled and scored
-	targetnodes = gr2dt(nodesgr)
+# One row per copy of every half-node: node_id, side, start, end, width, unique.id (row number) and
+# copy (1 to CN). Order: node by node, left copies then right copies. An odd base goes to the right.
+.half_node_copies = function(gg){
+	nodes = as.data.table(gg$nodes$dt)[, .(node_id = node.id, seqnames, start, end, cn)]
+	halves = nodes[rep(seq_len(.N), each = 2)]
+	halves[, side := rep(c('left', 'right'), nrow(nodes))]
+	halves[, width := end - start + 1]
+	halves[, width := ifelse(side == 'left', floor(width/2), ceiling(width/2))]
+	halves[side == 'left', end := as.integer(start + width - 1)]
+	halves[side == 'right', start := as.integer(end - width + 1)]
+	halves = halves[rep(seq_len(.N), cn)]
+	halves[, unique.id := .I]
+	halves[, copy := rowid(node_id, side)]
+	halves[, cn := NULL][]
+}
 
-	#split nodes in half: our model of walks on the genome graph requires that we optimize over
-	#all possible wirings of left-junctions to right-junctions at a given node. To this end we
-	#consider the left- and right- halves of a node as distinct.
-	nodesdt.split = targetnodes[rep(seq_len(.N), each=2)][,
-		side:=ifelse(mod(.I, 2)==1, 'left', 'right')][,
-		.(start, end, seqnames, node.id, cn, side)][,
-		width:=ifelse(side=='left', floor((end-start+1)/2), ceil((end-start+1)/2))]
-	nodesdt.split[side=='left', end:=start+width-1]
-	nodesdt.split[side=='right', start:=end-width+1]
+# One row per copy of every junction: edge_id, and the half-node copies n1 and n2 it joins. The
+# k-th junction copy at a node side takes the k-th copy of that half (all n1 ends first, then all
+# n2 ends; problem.py Graph.from_tables() uses the same order). Copies left over are walk ends.
+# gg.to.wiring() is not used here: it hands out the copies in another order, and wirings saved by
+# earlier runs (best_b.npy, wirings.npy) would then silently mean other karyotypes.
+.junction_copies = function(gg, halves){
+	# a graph without junctions (e.g. diploid) has an edge table without these columns
+	if (!length(gg$edges))
+		return(data.table(edge_id = integer(0), n1 = integer(0), n2 = integer(0)))
+	junctions = as.data.table(gg$edges$dt)
+	if (is.null(junctions$cn)) stop('prep_data_for_py: graph edges have no cn')
+	junctions = junctions[rep(seq_len(.N), cn)]
+	ends = junctions[, .(node_id = c(n1, n2), side = c(n1.side, n2.side))]
+	ends[, copy := rowid(node_id, side)]
+	id = halves[ends, on = .(node_id, side, copy), unique.id]
+	n = nrow(junctions)
+	data.table(edge_id = seq_len(n), n1 = id[seq_len(n)], n2 = id[n + seq_len(n)])
+}
 
-	#now we consider each copy of each half-node as unique, and give it a unique ID. This is so
-	#we can keep track of junction mappings
-	dedup.nodes = nodesdt.split[rep(seq_len(.N), cn)][,
-		.(start, end, seqnames, node_id = node.id, side)][, unique.id:=.I]
-
-	#Now we have to tile the target region which we are going to simulate and fit to data,
-	#making sure our tiles match up with edges of nodes
-
-	# the fit is scored on the data's own bins (no assumption about how counts
-	# are spread inside a bin; reload the data at a finer resolution if needed): bins = the
-	# observed bins overlapping the target. The model is simulated on tiles = bins cut at
-	# pix.size and at node boundaries (exactly the tiles forward_simulate() uses; not at
-	# half-node boundaries), so every tile lies inside one bin, and the expected map
-	# is summed into bins before scoring (as compmaps() rebins onto the observed bins).
+# The bins that are scored: the map's own bins overlapping the target, so nothing is assumed about
+# how counts are spread inside a bin. keep = FALSE: at least half in the reference mask, not scored.
+.data_bins = function(gm, target_region, mask, gg){
 	bins = gm$gr[gm$gr %^% target_region]
 	# no seqinfo: a map's seqlengths can differ from the graph's
 	bins = GRanges(as.character(seqnames(bins)), ranges(bins))
-	# keep = less than half of the bin in the reference mask (kinf scores only pixels between
-	# kept bins); mask = NULL: shipped mask of the graph's build, FALSE: every bin kept
 	bins$keep = .scoring_keep(bins, mask, gg)
-	tiled.target = gr.merge(gr.tile(bins, pix.size),
-		dt2gr(targetnodes[cn>0, .(seqnames, start, end)]))[, c()]
-	# nodes sharing coordinates (allelic h1/h2) give the same tile once per node: keep one (its
-	# copies come from every node overlapping it, below), and stop if tiles overlap without
-	# identical coordinates
-	tiled.target = tiled.target[!duplicated(gr2dt(tiled.target)[, .(seqnames, start, end)])]
-	if (any(countOverlaps(tiled.target,
-		tiled.target) > 1)){
+	bins
+}
+
+# The tiles the expected map is simulated on: the bins cut at pix.size and at node boundaries, by
+# prep_for_sim() as in forward_simulate(). One row per tile and node covering it: on allelic graphs
+# the h1 and h2 nodes of a locus share a tile (same tile.id). Every tile lies in one bin (bin.id),
+# into which it is summed.
+.simulation_tiles = function(bins, gg, pix.size){
+	tiles = prep_for_sim(list(graph = gg), bins, pix.size)$tiled.target
+	tiles = tiles[cn > 0, .(seqnames, start, end, width, node.id)]
+	# chromosomes in the order of the bins
+	tiles = tiles[order(match(as.character(seqnames), as.character(seqnames(bins))))]
+	tiles[, tile.id := .GRP, by = .(seqnames, start, end)]
+	unique_tiles = dt2gr(unique(tiles[, .(seqnames = as.character(seqnames), start, end)]))
+	if (any(countOverlaps(unique_tiles, unique_tiles) > 1))
 		stop('prep_data_for_py: tiles overlap without matching coordinates ',
 			'(do h1/h2 nodes have different boundaries?)')
-	}
-	tb = findOverlaps(GRanges(as.character(seqnames(tiled.target)), ranges(tiled.target)), bins,
-		type='within')
-	if (length(tb) != length(tiled.target) ||
-		any(duplicated(queryHits(tb)))){
+	in_bin = findOverlaps(unique_tiles, bins, type = 'within')
+	if (!identical(sort(queryHits(in_bin)), seq_along(unique_tiles)))
 		stop('prep_data_for_py: a tile is not inside exactly one data bin')
-	}
-	tiled.target$bin.id = subjectHits(tb)[order(queryHits(tb))]
+	bin = subjectHits(in_bin)[order(queryHits(in_bin))]
+	tiles[, bin.id := bin[tile.id]][]
+}
 
-	# every copy of every tile: the forward model treats a tile as a point at its centre
-	# (forward_kernel.cpp: mid), so a tile copy belongs to the copy of the half-node that
-	# contains its centre (one copy per node copy), even when the tile spans the node's
-	# midpoint; leftdist / rightdist = distance from the centre to that half's left / right end
-	# (+ 1/2), through which kinf measures distances along the walk.
-	tc = gr2dt(tiled.target)[, .(seqnames, start, end, width)][, tile.id:=.I]
-	ctr = tc[, .(seqnames, start=floor((start+end)/2), end=floor((start+end)/2), tile.id)]
-	ov = findOverlaps(GRanges(as.character(ctr$seqnames), IRanges(ctr$start, ctr$end)),
-		GRanges(as.character(dedup.nodes$seqnames),
-			IRanges(dedup.nodes$start, dedup.nodes$end)))
-	dedup.tiles = data.table(tile.id=ctr$tile.id[queryHits(ov)],
-		unique.id=dedup.nodes$unique.id[subjectHits(ov)])
-	dedup.tiles[, `:=`(width=tc$width[tile.id], start=tc$start[tile.id], end=tc$end[tile.id])]
-	dedup.tiles[, leftdist:=start-dedup.nodes[unique.id]$start + width/2]
-	dedup.tiles[, rightdist:=dedup.nodes[unique.id]$end - end + width/2]
-	dedup.tiles = dedup.tiles[order(tile.id, unique.id),
-		.(width, unique.id, tile.id, leftdist, rightdist)]
-
-	# now we actually set up the machinery for permutations at a given node. keep track of every
-	# unique junction
-	dedup.edges = edgesdt[rep(seq_len(.N), cn)][, cn:=NULL][, edge_id:=.I]
-	edges_long = data.table::melt(dedup.edges,
-		id.vars = c("edge_id", "type"),
-		measure.vars = list(c("n1", "n2"), c("n1.side", "n2.side")),
-		variable.name = "role",
-		value.name = c("node_id", "side"))
-	edges_long[, occ := seq_len(.N), by = .(node_id, side)]
-	dedup.nodes[, occ := seq_len(.N), by = .(node_id, side)]
-	edges_long = merge.data.table(edges_long,
-		dedup.nodes[, .(node_id, side, occ, unique.id)],
-		by = c("node_id", "side", "occ"),
-		all.x = TRUE)
-	if (nrow(edges_long) == 0){  # no junctions: dcast cannot cast an empty table
-		edges_unique = data.table(edge_id=integer(0), type=character(0),
-			unique.id.n1=integer(0), unique.id.n2=integer(0))
-	} else {
-		edges_unique = dcast(edges_long, edge_id + type ~ role, value.var = "unique.id")
-		setnames(edges_unique, c("1", "2"), c("unique.id.n1", "unique.id.n2"))
-	}
-
-	# two data tables. External edges are fixed junctions connecting two nodes, while internal
-	# edges are the edges connecting the two halves of a given node, which we can optimize over
-	# by permuting them appropriately
-	external_edges = merge.data.table(dedup.edges, edges_unique, by = c("edge_id", "type"))[,
-		.(edge_id, n1 = unique.id.n1, n2 = unique.id.n2)]
-	internal_edges = cbind(dedup.nodes[side=='left'][, .(node_id, left=unique.id)],
-		dedup.nodes[side=='right'][, .(right=unique.id)])[, copies:=.N, by=node_id]
-
-	# We do a final merge of the nodes
-	dedup.nodes = merge.data.table(dedup.nodes,
-		nodesdt.split[, .(node_id=node.id, side, width)], by=c('node_id', 'side'),
-		all.x=TRUE)[, .(node_id, side, unique.id, width)]
-
-	# observed counts on the data bins, as they are (no split, no rounding); i, j index bins.csv
-	# rows
-	gm_rebin = rebin_matrix(gm, bins)
-
-	# put in a named list and write to files for Python to read
-	data.out = list(tiled_target = gr2dt(tiled.target), dedup_tiles = dedup.tiles,
-		nodes = dedup.nodes, internal_edges = internal_edges,
-		external_edges = external_edges, bins = gr2dt(bins), gm_dat = gm_rebin$dat,
-		depth=depth, purity=purity,
-		# genome outside the graph's nodes, for kinf's conserved background
-		conserve = .kinf_conserve_table(gg, alpha))
-	if (!is.null(write.to.folder)){
-		lapply(1:length(data.out), function(i){
-			thisname = names(data.out)[i]
-			write.csv(data.out[[i]], paste0(write.to.folder, thisname, '.csv'))
-		})
-	}
-	# optional ground truth (a gWalk): noiseless R map at the same depth, simulated by
-	# forward_simulate() on the data bins (its tiles = the bins cut at pix.size and node
-	# boundaries = tiled_target.csv; on allelic graphs one tile per h1/h2 node, both counted),
-	# then summed into the data bins: truth_expected.csv i,j index bins.csv rows
-	if (!is.null(truth) && !is.null(write.to.folder)){
-		truth_sim = forward_simulate(truth, target_region=bins, pix.size=pix.size,
-			depth=depth, purity=purity, conserve=conserve, alpha=alpha)
-		# summed into the data bins (tiles nest in bins, so the rebin is an exact sum): i, j
-		# index bins.csv rows
-		truth_sim = rebin_matrix(truth_sim, bins)
-		write.csv(truth_sim$dat[, .(i, j, value)],
-			paste0(write.to.folder, 'truth_expected.csv'), row.names=FALSE)
-		# kinf counts walk copies one entry each: a walk with cn k is written k times
-		tidx = rep(seq_along(truth), if (is.null(truth$dt$cn)) 1 else truth$dt$cn)
-		writeLines(jsonlite::toJSON(list(snode.ids = lapply(truth$snode.id[tidx],
-			function(x){as.integer(x)}), circular = as.logical(truth$circular[tidx])),
-			auto_unbox=FALSE), paste0(write.to.folder, 'truth_gwalks.json'))
-	}
-	return(data.out)
+# One row per copy of every tile: tile.id, width, and the half-node copy it sits on (unique.id). As
+# in the forward model (forward_kernel.cpp: mid) a tile is a point at its centre, so it belongs to
+# the half that contains its centre, even if it reaches into the other one. leftdist, rightdist:
+# from the centre to the ends of that half (+ 1/2). kinf adds these up to get distances along a
+# walk.
+.tile_copies = function(tiles, halves){
+	copies = merge(tiles, halves[, .(node.id = node_id, unique.id, half_start = start,
+		half_end = end)], by = 'node.id', allow.cartesian = TRUE)
+	copies[, centre := floor((start + end)/2)]
+	copies = copies[centre >= half_start & centre <= half_end]
+	copies[, leftdist := start - half_start + width/2]
+	copies[, rightdist := half_end - end + width/2]
+	copies[order(tile.id, unique.id), .(width, unique.id, tile.id, leftdist, rightdist)]
 }
 
 # conserve.csv of a kinf export: alpha (NA with conserve = FALSE) and the 2 reference copies of the
 # genome outside the graph's nodes: cis_out (their cis contacts >= 10 kb), G_out (their copy-bp)
 .kinf_conserve_table = function(gg, alpha = NULL){
-	o = conserve_outside(gg)
-	data.table(alpha = if (is.null(alpha)) NA_real_ else alpha, cis_out = o$cis, G_out = o$bp)
+	outside = conserve_outside(gg)
+	data.table(alpha = if (is.null(alpha)) NA_real_ else alpha, cis_out = outside$cis,
+		G_out = outside$bp)
 }
 
 ## -----------------------------------------------------------------------------
@@ -587,44 +554,52 @@ prep_data_for_py <- function(gg, gm, depth, purity=1, pix.size=1e5, target_regio
 
 .kinf_runs_dir = function(){
 	cfg = kinf_config()
-	d = cfg$workroot %||% (if (!is.null(cfg$envdir)) file.path(cfg$envdir, 'runs'))
-	if (is.null(d))
+	if (is.null(cfg$envdir))
 		stop('no shared run folder: give workdir = (on a filesystem the compute nodes see)')
+	d = file.path(cfg$envdir, 'runs')
 	dir.create(d, recursive = TRUE, showWarnings = FALSE)
 	d
 }
 
-# Run (local) or submit (slurm) cli.py on an exported problem folder; output goes to out
-# (default workdir/out); the log of a quiet local run to out.log.
+# Run (local) or submit (slurm) cli.py on an exported problem folder; output goes to out. args:
+# named list of cli.py options, NULLs dropped.
 .kinf_launch = function(problem, workdir, python, args, truth = FALSE, backend = 'local',
-	slurm = list(),
-	wait = TRUE, gpu = NULL, cores = NULL, verbose = TRUE, out = file.path(workdir, 'out')){
-	odir = out
-	cmd = c(python, file.path(kinf_dir(), 'cli.py'), problem, odir)
+	slurm = list(), wait = TRUE, gpu = NULL, cores = NULL, verbose = TRUE,
+	out = file.path(workdir, 'out')){
+	cmd = c(python, file.path(kinf_dir(), 'cli.py'), problem, out)
 	args = Filter(Negate(is.null), args)
-	for (nm in names(args))
-		cmd = c(cmd, paste0('--', nm), format(args[[nm]], scientific = FALSE))
+	for (name in names(args))
+		cmd = c(cmd, paste0('--', name), format(args[[name]], scientific = FALSE))
 	if (truth) cmd = c(cmd, '--truth')
-	if (backend == 'local'){
-		if (!is.null(cores)) cmd = c('taskset', '-c', paste(cores, collapse = ','), cmd)
-		envs = .kinf_envs(python,
-			if (!is.null(gpu)) paste0('CUDA_VISIBLE_DEVICES=',
-				paste(gpu, collapse = ',')))
-		if (verbose) message('running: ', paste(cmd, collapse = ' '))
-		log = if (odir == file.path(workdir, 'out')) file.path(workdir,
-			'infer.log') else paste0(odir, '.log')
-		status = system2('env', c(envs, shQuote(cmd)), stdout = if (verbose) '' else log,
-			stderr = if (verbose) '' else log)
-		if (!identical(as.integer(status), 0L))
-			stop('cli.py failed (exit ', status, '); problem folder kept in ', problem,
-				if (!verbose) paste0('\n',
-					paste(utils::tail(readLines(log), 20), collapse = '\n')))
-		return(structure(list(job_id = NA, workdir = workdir, backend = 'local'),
-			class = 'kinf_job'))
-	}
+	job = structure(list(job_id = NA, workdir = workdir, backend = backend), class = 'kinf_job')
+	if (backend == 'local')
+		.kinf_run_local(cmd, python, problem, workdir, out, gpu, cores, verbose)
+	else
+		job$job_id = .kinf_submit(cmd, python, workdir, out, slurm, wait, verbose)
+	job
+}
+
+# Run cmd here and stop if it fails. verbose = FALSE: its output goes to a log file,
+# workdir/infer.log (<out>.log when out is not the default workdir/out).
+.kinf_run_local = function(cmd, python, problem, workdir, out, gpu, cores, verbose){
+	if (!is.null(cores)) cmd = c('taskset', '-c', paste(cores, collapse = ','), cmd)
+	envs = .kinf_envs(python,
+		if (!is.null(gpu)) paste0('CUDA_VISIBLE_DEVICES=', paste(gpu, collapse = ',')))
+	if (verbose) message('running: ', paste(cmd, collapse = ' '))
+	log = if (out == file.path(workdir, 'out')) file.path(workdir, 'infer.log')
+		else paste0(out, '.log')
+	output = if (verbose) '' else log
+	status = system2('env', c(envs, shQuote(cmd)), stdout = output, stderr = output)
+	if (!identical(as.integer(status), 0L))
+		stop('cli.py failed (exit ', status, '); problem folder kept in ', problem,
+			if (!verbose) paste0('\n', .last_lines(log, 20)))
+}
+
+# Submit cmd as a Slurm job and return its id; wait = TRUE: return when the job has finished, stop
+# if it failed.
+.kinf_submit = function(cmd, python, workdir, out, slurm, wait, verbose){
 	if (!nzchar(Sys.which('sbatch')))
 		stop('sbatch not found: backend = "slurm" needs a Slurm submit host')
-	s = .kinf_slurm(slurm)
 	envs = .kinf_envs(python)
 	unsets = envs[which(envs == '-u') + 1]
 	script = file.path(workdir, 'kinf_job.sh')
@@ -634,36 +609,41 @@ prep_data_for_py <- function(gg, gm, depth, purity=1, pix.size=1e5, target_regio
 		'echo "host $(hostname) CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-unset}"',
 		paste(shQuote(cmd), collapse = ' ')), script)
 	Sys.chmod(script, '755')
-	sargs = c('--parsable', '--job-name', 'kinf', '--output',
-		file.path(workdir, 'slurm-%j.out'),
-		if (!is.null(s$partition)) paste0('--partition=', s$partition),
-		if (!is.null(s$gres)) paste0('--gres=', s$gres),
-		if (!is.null(s$time)) paste0('--time=', s$time),
-		if (!is.null(s$mem)) paste0('--mem=', s$mem),
-		if (!is.null(s$cpus)) paste0('--cpus-per-task=', s$cpus),
-		if (!is.null(s$account)) paste0('--account=', s$account),
-		s$extra, if (wait) '--wait', script)
-	if (verbose) message('sbatch ', paste(sargs, collapse = ' '))
-	out = suppressWarnings(system2('sbatch', shQuote(sargs), stdout = TRUE, stderr = TRUE))
-	id = utils::tail(grep('^[0-9]+', out, value = TRUE), 1)
+
+	settings = .kinf_slurm(slurm)
+	flags = c(partition = '--partition=', gres = '--gres=', time = '--time=', mem = '--mem=',
+		cpus = '--cpus-per-task=', account = '--account=')
+	flags = flags[names(flags) %in% names(Filter(Negate(is.null), settings))]
+	sbatch_args = c('--parsable', '--job-name', 'kinf',
+		'--output', file.path(workdir, 'slurm-%j.out'),
+		paste0(flags, unlist(settings[names(flags)])),
+		settings$extra, if (wait) '--wait', script)
+	if (verbose) message('sbatch ', paste(sbatch_args, collapse = ' '))
+	reply = suppressWarnings(system2('sbatch', shQuote(sbatch_args), stdout = TRUE,
+		stderr = TRUE))
+	id = utils::tail(grep('^[0-9]+', reply, value = TRUE), 1)
+	if (!length(id)) stop('sbatch failed:\n', paste(reply, collapse = '\n'))
 	id = sub(';.*', '', id)
-	job = structure(list(job_id = if (length(id)) id else NA, workdir = workdir,
-		backend = 'slurm'),
-		class = 'kinf_job')
-	st = attr(out, 'status')
-	if (!length(id)) stop('sbatch failed:\n', paste(out, collapse = '\n'))
 	if (verbose) message('submitted Slurm job ', id)
-	if (wait && !is.null(st) && st != 0)
-		stop('Slurm job ', id, ' failed (sbatch exit ', st, '):\n', .kinf_logtail(job))
-	if (wait && !file.exists(file.path(odir, 'summary.json')))
+	if (!wait) return(id)
+
+	status = attr(reply, 'status')
+	job = list(job_id = id, workdir = workdir)
+	if (!is.null(status) && status != 0)
+		stop('Slurm job ', id, ' failed (sbatch exit ', status, '):\n', .kinf_logtail(job))
+	if (!file.exists(file.path(out, 'summary.json')))
 		stop('Slurm job ', id, ' finished without results:\n', .kinf_logtail(job))
-	job
+	id
+}
+
+.last_lines = function(file, n){
+	paste(utils::tail(readLines(file, warn = FALSE), n), collapse = '\n')
 }
 
 .kinf_logtail = function(job, n = 25){
 	f = file.path(job$workdir, paste0('slurm-', job$job_id, '.out'))
 	if (!file.exists(f)) return('(no slurm log)')
-	paste(utils::tail(readLines(f, warn = FALSE), n), collapse = '\n')
+	.last_lines(f, n)
 }
 
 ## -----------------------------------------------------------------------------
@@ -689,8 +669,8 @@ prep_data_for_py <- function(gg, gm, depth, purity=1, pix.size=1e5, target_regio
 #'   pix.size and at node boundaries, then summed into the bins. For an .mcool it also picks the
 #'   resolution read.
 #' @param target_region GRanges to fit; default: the whole graph (streduce(gg$nodes$gr)).
-#' @param ploidy CN outside the graph's nodes, for the depth estimate from an .mcool.
-#' @param purity only 1 is supported.
+#' @param ploidy CN outside the graph's nodes, for the depth estimate from an .mcool with conserve =
+#'   FALSE. Not used otherwise.
 #' @param method 'mcmc' (independent chains at T = 1) or 'greedy' (T = 0).
 #' @param chains,steps,block,seed search settings: chains, proposals per chain, proposals per
 #'   compiled block (one trace row each), random seed.
@@ -739,7 +719,6 @@ prep_data_for_py <- function(gg, gm, depth, purity=1, pix.size=1e5, target_regio
 #'   gWalks, best first) and nlls; with history_every > 0 also history;
 #'   with backend = 'slurm', wait = FALSE a kinf_job handle.
 infer_karyotype = function(gg, hic, depth = NULL, pix.size = 1e6, target_region = NULL, ploidy = 2,
-	purity = 1,
 	method = c('mcmc', 'greedy'), chains = 16, steps = 20000, block = 500, seed = 0,
 	device = c('auto', 'gpu', 'cpu'), gpu = NULL, cores = NULL,
 	backend = c('local', 'slurm'), slurm = list(), wait = TRUE, workdir = NULL,
@@ -750,7 +729,6 @@ infer_karyotype = function(gg, hic, depth = NULL, pix.size = 1e6, target_region 
 	method = match.arg(method)
 	device = match.arg(device)
 	backend = match.arg(backend)
-	if (purity != 1) stop('purity != 1 is not supported by the Python model yet')
 	py = kinf_python(python)
 	.kinf_check_graph(gg)
 	if (length(gg$nodes) > 200)
@@ -763,7 +741,7 @@ infer_karyotype = function(gg, hic, depth = NULL, pix.size = 1e6, target_region 
 	if (is.null(workdir))
 		workdir = if (backend == 'slurm') tempfile('kinf_',
 			tmpdir = .kinf_runs_dir()) else tempfile('kinf_')
-	if (backend == 'slurm' && grepl('^(/tmp|/var/tmp|/dev/shm)', workdir))
+	if (backend == 'slurm' && .is_node_local(workdir))
 		warning('workdir ', workdir,
 			' is probably node-local; the Slurm job may not see it')
 
@@ -781,8 +759,8 @@ infer_karyotype = function(gg, hic, depth = NULL, pix.size = 1e6, target_region 
 	workdir = normalizePath(workdir, mustWork = FALSE)
 	pdir = file.path(workdir, 'problem')
 	dir.create(pdir, recursive = TRUE, showWarnings = FALSE)
-	prep_data_for_py(gg = gg, gm = hic, depth = depth, purity = purity, pix.size = pix.size,
-		target_region = target_region, write.to.folder = paste0(pdir, '/'), truth = truth,
+	prep_data_for_py(gg = gg, gm = hic, depth = depth, pix.size = pix.size,
+		target_region = target_region, write.to.folder = pdir, truth = truth,
 		mask = mask, conserve = conserve, alpha = h$alpha)
 	init_file = .kinf_init_file(init, workdir)
 	job = .kinf_launch(problem = pdir, workdir = workdir, python = py,
@@ -817,17 +795,35 @@ infer_karyotype = function(gg, hic, depth = NULL, pix.size = 1e6, target_region 
 	out
 }
 
+#' Read a gwalks.json written by cli.py (signed snode ids + circular flags) as a gWalk on graph
+#' (the gGraph that was exported), or as a plain list when graph is NULL.
+read_kinf_gwalks = function(path, graph = NULL){
+	.parse_walks(jsonlite::read_json(path, simplifyVector = FALSE), graph)
+}
+
 #' Read a topk.json written by cli.py --topk: list(kars = gWalks on graph (or plain walk lists when
 #' graph is NULL), best first, nlls).
 read_kinf_topk = function(path, graph = NULL){
 	x = jsonlite::read_json(path, simplifyVector = FALSE)
-	kars = lapply(x, function(k){
-		snode.id = lapply(k$snode.ids, function(w) as.integer(unlist(w)))
-		circular = as.logical(unlist(k$circular))
-		if (is.null(graph)) list(snode.id = snode.id, circular = circular)
-		else gW(graph = graph, snode.id = snode.id, circular = circular)
-	})
-	list(kars = kars, nlls = vapply(x, function(k) as.numeric(k$nll), numeric(1)))
+	list(kars = lapply(x, .parse_walks, graph = graph),
+		nlls = vapply(x, function(k) as.numeric(k$nll), numeric(1)))
+}
+
+# one karyotype of the two files above (lists, so that walks of one node stay walks)
+.parse_walks = function(x, graph){
+	snode.id = lapply(x$snode.ids, function(walk) as.integer(unlist(walk)))
+	circular = as.logical(unlist(x$circular))
+	if (is.null(graph)) return(list(snode.id = snode.id, circular = circular))
+	gW(graph = graph, snode.id = snode.id, circular = circular)
+}
+
+# Write a gWalk in the same format. kinf wants one entry per copy: a walk with cn k is written k
+# times.
+.write_walks_json = function(walks, path){
+	copies = rep(seq_along(walks), if (is.null(walks$dt$cn)) 1 else walks$dt$cn)
+	x = list(snode.ids = lapply(walks$snode.id[copies], as.integer),
+		circular = as.logical(walks$circular[copies]))
+	writeLines(jsonlite::toJSON(x, auto_unbox = FALSE), path)
 }
 
 #' Collect a Slurm kinf job submitted with infer_karyotype(..., backend = 'slurm', wait = FALSE).
@@ -874,9 +870,7 @@ print.kinf_job = function(x, ...){
 	if (is.null(init)) return(NULL)
 	if (inherits(init, 'gWalk')){
 		f = file.path(workdir, 'init_gwalks.json')
-		writeLines(jsonlite::toJSON(list(snode.ids = lapply(init$snode.id, as.integer),
-			circular = as.logical(init$circular)),
-			auto_unbox = FALSE), f)
+		.write_walks_json(init, f)
 		return(f)
 	}
 	if (is.list(init) && !is.null(init$workdir)){
@@ -895,16 +889,6 @@ print.kinf_job = function(x, ...){
 	if (normalizePath(init) != normalizePath(f, mustWork = FALSE))
 		file.copy(init, f, overwrite = TRUE)
 	f
-}
-
-#' Read a gwalks.json written by cli.py (signed snode ids + circular flags) as a gWalk on graph
-#' (the gGraph that was exported), or as a plain list when graph is NULL.
-read_kinf_gwalks = function(path, graph = NULL){
-	x = jsonlite::read_json(path, simplifyVector = FALSE)  # keep length-1 walks as lists
-	snode.id = lapply(x$snode.ids, function(w) as.integer(unlist(w)))
-	circular = as.logical(unlist(x$circular))
-	if (is.null(graph)) return(list(snode.id = snode.id, circular = circular))
-	gW(graph = graph, snode.id = snode.id, circular = circular)
 }
 
 # The model check values stored in inst/python/kinf/data/fastkar_model.json, recomputed from the

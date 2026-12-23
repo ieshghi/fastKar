@@ -88,8 +88,7 @@ centromere_bins = function(bins, build, gap=1e6, ok=NULL){
 		chr=as.character(seqnames(pt))[queryHits(o)], side=pt$side[queryHits(o)],
 		cn=cn[subjectHits(o)])[order(factor(chr, as.character(chrs)), side)]
 }
-# mcool helpers; not used inside the package (estimate.depthratio() reads chromosome names
-# itself)
+# resolutions of a .hic / .mcool file, and whether an .mcool names its chromosomes chr1, ...
 hic_res = function(path) {
 	path = normalizePath(path)
 	pathtype = tools::file_ext(path)
