@@ -257,8 +257,12 @@ test_that("read_snap_windows: precise anchors get snap.precise, IMPRECISE/DSCRD 
 	g2$edges[5]$mark(EVDNC = "DSCRD")
 	expect_identical(read_snap_windows(cu[, c("support", "anchor")], g2, 250, 30)$snap.win,
 		cu$snap.win)
-	expect_identical(unique(read_snap_windows(cu[, c("support", "anchor")], gg, snap = 20,
-		snap.precise = 30)$snap.win[1:4]), 20L)  # capped
+	expect_warning(capped <- read_snap_windows(cu[, c("support", "anchor")], gg, snap = 20,
+		snap.precise = 30), "snap.precise (30) capped at snap (20)", fixed = TRUE)
+	expect_identical(unique(capped$snap.win[1:4]), 20L)
+	## no warning when the cap changes nothing
+	expect_no_warning(read_snap_windows(cu[, c("support", "anchor")], gg, snap = 30,
+		snap.precise = 30))
 })
 
 test_that("snapping: a read starting 1 bp before a precise '+' breakend loses the 1-bp piece", {

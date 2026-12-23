@@ -396,14 +396,18 @@ snap_read_ends <- function(qq, cuts) {
 #' no anchors)
 #' @param e.gg event gGraph whose ALT junctions gave the anchors
 #' @param snap window (bp) for imprecise anchors, normally the `snap` used to build the cuts
-#' @param snap.precise (default = 30) window (bp) for precise anchors; capped at `snap`
+#' @param snap.precise (default = 30) window (bp) for precise anchors; capped at `snap`, with a
+#' warning when the cap changes it
 #' @return `dis.bps` with logical column `precise` (NA for novel cuts) and integer column
 #' `snap.win`
 #' @author Andrew Ma
 #' @export
 read_snap_windows <- function(dis.bps, e.gg, snap, snap.precise = 30) {
 	# a wider precise window could carry a read end across a novel cut
-	snap.precise <- min(snap.precise, snap)
+	if (snap.precise > snap) {
+		warning("snap.precise (", snap.precise, ") capped at snap (", snap, ")")
+		snap.precise <- snap
+	}
 	anc <- if (is.null(dis.bps$anchor)) rep(FALSE, length(dis.bps)) else
 		dis.bps$anchor %in% TRUE
 	prec <- rep(NA, length(dis.bps))
