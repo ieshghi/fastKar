@@ -680,7 +680,8 @@ chr_rename <- function(x, style, back = FALSE) {
 #'
 #' Reads long reads overlapping the event footprint from the tumor ONT bam, smooths their cigars and
 #' converts them to a simplified gWalk (one walk per read). A record that overlaps two windows of
-#' the footprint is fetched once per window; the identical copies are dropped, keeping one.
+#' the footprint is fetched once per window; the identical copies are dropped, keeping one. The same
+#' key (qname, flag, position, strand and cigar) also drops records stored twice in the bam itself.
 #'
 #' @param pr pair id
 #' @param e.gr GRanges footprint to read
