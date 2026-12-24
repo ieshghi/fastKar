@@ -22,10 +22,12 @@ lifting to reference}
 
 \item{verbose}{(default = T)}
 
-\item{join.tol}{(default = 50) bp: with \code{ignore.overlaps = TRUE}, how far the second segment's
-reference start may be from where the first segment puts the shared read bases for the two to
-be joined. Read positions after \code{\link[=smooth.cigar]{smooth.cigar()}} are off by (small deletions - small
-insertions), so the two rarely agree exactly; a negative value joins nothing.}
+\item{join.tol}{(default = 50) single number, bp: with \code{ignore.overlaps = TRUE}, the tolerance
+for "same placement". For '+' records the next record's reference start, and for '-' records its
+reference end, must lie within \code{join.tol} bp of where the shared read bases would place it. The
+default of 50 bp matches the 50 bp threshold of \code{\link[=smooth.cigar]{smooth.cigar()}}. Read positions after
+\code{\link[=smooth.cigar]{smooth.cigar()}} are off by (small deletions - small insertions), so the two rarely agree
+exactly; a negative value joins nothing.}
 }
 \value{
 gWalk object with nodes and edges lifted to reference coordinates

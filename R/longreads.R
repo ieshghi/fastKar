@@ -95,10 +95,12 @@ smooth.cigar = function(alignments = NULL, smooth.thresh = 50){
 #' lifting to reference
 #' @param drop (default = 0) integer for dropping nodes in read space
 #' @param verbose (default = T)
-#' @param join.tol (default = 50) bp: with `ignore.overlaps = TRUE`, how far the second segment's
-#' reference start may be from where the first segment puts the shared read bases for the two to
-#' be joined. Read positions after [smooth.cigar()] are off by (small deletions - small
-#' insertions), so the two rarely agree exactly; a negative value joins nothing.
+#' @param join.tol (default = 50) single number, bp: with `ignore.overlaps = TRUE`, the tolerance
+#' for "same placement". For '+' records the next record's reference start, and for '-' records its
+#' reference end, must lie within `join.tol` bp of where the shared read bases would place it. The
+#' default of 50 bp matches the 50 bp threshold of [smooth.cigar()]. Read positions after
+#' [smooth.cigar()] are off by (small deletions - small insertions), so the two rarely agree
+#' exactly; a negative value joins nothing.
 #' @return gWalk object with nodes and edges lifted to reference coordinates
 #' @author Marcin Imielinski, Joe DeRose, Xiaotong Yao, Andrew Ma
 #' @export
@@ -112,6 +114,9 @@ alignments2gw = function(alignments, drop = 0, ignore.overlaps = TRUE, verbose =
 	if (!inherits(alignments, 'GRanges') ||
 		!all(c('qname', 'cigar', 'flag') %in%  names(values(alignments))))
 		stop('alignments input must be GRanges with fields $qname $cigar and $flag')
+
+	if (!is.numeric(join.tol) || length(join.tol) != 1 || is.na(join.tol))
+		stop('join.tol must be a single non-NA number (bp)')
 
 	if (verbose)
 		message('making cgChain')
@@ -177,14 +182,21 @@ alignments2gw = function(alignments, drop = 0, ignore.overlaps = TRUE, verbose =
 #'
 #' Helper of [alignments2gw()]. `dt` has one row per alignment link: seqnames, start, end and strand
 #' are its reference range, links.x.ranges.start/end its read range (read orientation; a link is
-#' one M run, so both ranges have the same width); rows are ordered by qname and read start. A row is joined to the segment before it (the previous row, or the run of rows
-#' already joined) when both are on the same read, chromosome and strand, the read ranges overlap
+#' one M run, so both ranges have the same width); rows are ordered by qname and read start. A row
+#' is joined to the segment before it (the previous row, or the run of rows already joined) when
+#' both are on the same read, chromosome and strand, the read ranges overlap
 #' (o > 0, o = read bases from the row's first base to the segment's last base) and the row's
 #' reference range starts where the segment puts that first base: on '+', start = segment end -
 #' o + 1; on '-', end = segment start + o - 1; each within `tol` bp. A joined segment spans the
 #' reference and read ranges of its rows, and keeps the other columns of its first row. All other
 #' rows are left as they are: other chromosome or strand (e.g. fold-backs), no read overlap (e.g.
 #' a tandem duplication junction), or a reference step that the read overlap does not explain.
+#'
+#' Known limit: the overlap and the placement are computed from the smoothed read coordinates, so a
+#' long record's net small indels shift the expected placement (a same-placement continuation after
+#' a record with many net deletions can be missed; it then stays as a step-back). Only the previous
+#' row (or the segment being built) is compared, so a record that sorts between two same-placement
+#' records blocks their join.
 #' @noRd
 join_same_placement <- function(dt, tol = 50, verbose = TRUE) {
 	n <- nrow(dt)
@@ -689,15 +701,17 @@ read_walk <- function(pr, e.gr, pairs.dt, pad = 50) {
 		ignore.indels = FALSE, tag = c("SA"))
 	## read.bam() fetches each window of q.gr on its own, so a record that overlaps two windows
 	## comes back twice (identical copies) and would put its segments twice into the read's walk:
-	## keep one copy. The key is the whole record, not the read name (a read's primary and
-	## supplementary records share the name and are all kept); end() is not in the key because
-	## read.bam's end ignores '='/'X' cigar ops.
+	## keep one copy. The same key also drops records stored twice in the bam itself and, with
+	## stripstrand = FALSE, the double fetches of opposite-strand windows. The key is the whole
+	## record, not the read name (a read's primary and supplementary records share the name and
+	## are all kept); end() is not in the key because read.bam's end ignores '='/'X' cigar ops.
 	if (length(e.r)) {
 		dup <- duplicated(data.table(qname = e.r$qname, flag = e.r$flag,
 			seqnames = as.character(GenomicRanges::seqnames(e.r)),
 			start = GenomicRanges::start(e.r),
 			strand = as.character(GenomicRanges::strand(e.r)), cigar = e.r$cigar))
-		message("dropping ", sum(dup), " duplicate record(s) (fetched once per overlapping window)")
+		message("dropping ", sum(dup),
+			" duplicate record(s) (same qname, flag, position, strand and cigar)")
 		e.r <- e.r[!dup]
 	}
 	## the reads go back to the graph's naming, so everything downstream sits in graph names

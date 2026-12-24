@@ -111,6 +111,9 @@ test_that("alignments2gw joins a '+' staircase (same read bases on the same refe
 	x2 = toy_recs(rec("1", 10001, "1000M1000S", "+"), rec("1", 10806, "800S1200M", "+"))
 	expect_equal(span_of(segs(x2)), "1:10001-12005+")
 	expect_equal(span_of(segs(x, join.tol = -1)), c("1:10001-11000+", "1:10801-12000+"))
+	## join.tol must be a single non-NA number
+	for (bad in list(NA, NA_real_, c(10, 50), "50", NULL))
+		expect_error(segs(x, join.tol = bad), "join.tol must be a single non-NA number")
 	## ignore.overlaps = FALSE is unchanged by join.tol
 	expect_equal(span_of(segs(x, ignore.overlaps = FALSE)),
 		span_of(segs(x, ignore.overlaps = FALSE, join.tol = -1)))
