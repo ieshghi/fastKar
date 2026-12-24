@@ -4,7 +4,7 @@
 \alias{event_graph}
 \title{Event graph}
 \usage{
-event_graph(pr, eid, pairs.dt, ftpad = 10000)
+event_graph(pr, eid, pairs.dt, ftpad = 10000, ftpad.frac = 0.1)
 }
 \arguments{
 \item{pr}{pair id}
@@ -13,7 +13,10 @@ event_graph(pr, eid, pairs.dt, ftpad = 10000)
 
 \item{pairs.dt}{data.table keyed/queryable by \code{pair} with a \code{complex} column (path to gGraph rds)}
 
-\item{ftpad}{(default = 1e4) padding added to the event footprint}
+\item{ftpad}{(default = 1e4) minimum padding added to the event footprint (bp)}
+
+\item{ftpad.frac}{(default = 0.1) fraction of the total footprint width (all ranges summed); the
+pad is max(ftpad, ftpad.frac x width), the same on every range; 0 gives the fixed ftpad}
 }
 \value{
 list with \code{e.gg} (event gGraph) and \code{e.gr} (padded footprint GRanges)

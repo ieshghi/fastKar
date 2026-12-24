@@ -4,20 +4,27 @@
 \alias{disjoin_graph}
 \title{Disjoin the event graph on read breakpoints}
 \usage{
-disjoin_graph(e.gg, e.gw, snap, pad = 50)
+disjoin_graph(e.gg, e.gw, snap, pad = 50, snap.precise = 100, min.support = 3L)
 }
 \arguments{
 \item{e.gg}{event gGraph}
 
 \item{e.gw}{read gWalk}
 
-\item{snap}{integer, max distance to snap read breakpoints to event-graph anchors}
+\item{snap}{integer, max distance to snap read breakpoints to event-graph anchors; also the
+read-end snapping window of imprecise anchors (see \code{\link[=read_snap_windows]{read_snap_windows()}})}
 
 \item{pad}{(default = 50) gap used to cluster novel breakpoints}
+
+\item{snap.precise}{(default = 100) read-end snapping window (bp) of precise anchors (see
+\code{\link[=read_snap_windows]{read_snap_windows()}}); does not change the cuts}
+
+\item{min.support}{(default = 3) minimum number of read breakpoints that make a novel
+breakpoint (one away from every anchor), passed to \code{\link[=jct.filter]{jct.filter()}}}
 }
 \value{
-list with \code{e.dis} (disjoined gGraph) and \code{dis.bps} (GRanges of breakpoints with \code{support}
-and \code{anchor})
+list with \code{e.dis} (disjoined gGraph) and \code{dis.bps} (GRanges of breakpoints with
+\code{support}, \code{anchor}, \code{precise} and \code{snap.win})
 }
 \description{
 Filters read-derived ALT breakpoints against the event graph's ALT breakpoints (jct.filter),

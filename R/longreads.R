@@ -4,10 +4,11 @@
 ## with BiocGenerics::score), probdists -> kar_probdists and jac -> jaccard, and
 ## the opt-in arguments compare_kars_data(seed=) and build_events(mc.events=).
 
-#' @importFrom data.table fifelse rleid fwrite
+#' @importFrom data.table fifelse rleid fwrite data.table setkeyv
 #' @importFrom GenomicAlignments explodeCigarOps explodeCigarOpLengths cigarWidthAlongQuerySpace
+#' @importFrom GenomicAlignments cigarWidthAlongReferenceSpace
 #' @importFrom GenomicRanges granges
-#' @importFrom IRanges ranges nearest distance
+#' @importFrom IRanges ranges `ranges<-` nearest distance
 #' @importFrom S4Vectors `mcols<-` values `values<-` split
 #' @importFrom GenomeInfoDb `seqlengths<-`
 #' @importFrom gChain cgChain links lift
@@ -21,12 +22,17 @@ NULL
 #' @title smooth.cigar
 #'
 #' @description
-#' makes a smoothed cigar by removing I's and converting D's to M's, all w/in a certain width
-#' threshold
+#' makes a smoothed cigar: every run of M/=/X ops and of I/D ops of at most `smooth.thresh` bp
+#' becomes one M op spanning the run's REFERENCE length (M + D). Small insertions are dropped and
+#' small deletions become M, so the alignment's reference span (and hence the reference coordinates
+#' downstream, e.g. in [alignments2gw()], whose gChain::cgChain takes each alignment's reference
+#' width from its cigar) is preserved exactly. The query length of the cigar then differs from
+#' `qwidth` by (small D - small I); only read-internal ordering uses query coordinates. Larger I/D
+#' and all other ops are kept as they are.
 #'
 #' @param alignments (default = NULL) GRanges or GRangesList of pooled reads
-#' @param smooth.thresh (default = 50) integer for largest deletion size to smooth
-#' @return GRanges or GRangesList of pooled reads with smoothed cigar strings
+#' @param smooth.thresh (default = 50) integer for largest insertion/deletion size to smooth
+#' @return GRanges of pooled reads with smoothed cigar strings (a GRangesList input is unlisted)
 #' @author Andrew Ma
 #' @export
 smooth.cigar = function(alignments = NULL, smooth.thresh = 50){
@@ -42,7 +48,7 @@ smooth.cigar = function(alignments = NULL, smooth.thresh = 50){
 	cigars.dt <- mcols(alignments) %>% as.data.table() %>% .[, .(qname, cigar, flag)]
 
 	# cigar editing: merge I's and D's into M's if they are below a certain threshold; preserves
-	# cigar query lens and qwidth
+	# the reference span
 	ops <- data.table(
 		listid = dunlist(explodeCigarOps(cigars.dt$cigar))$listid,
 		c.str  = as.character(dunlist(explodeCigarOps(cigars.dt$cigar))$V1),
@@ -50,10 +56,11 @@ smooth.cigar = function(alignments = NULL, smooth.thresh = 50){
 
 	ops[, mergeable := c.str %in% c("M","=","X") |
 		(c.str %in% c("I","D") & c.len <= smooth.thresh)]
-	ops[, qlen := fifelse(c.str %in% c("M","=","X","I"), c.len, 0L)]
+	# reference-consuming length
+	ops[, rlen := fifelse(c.str %in% c("M","=","X","D"), c.len, 0L)]
 	ops[, run  := rleid(mergeable), by = listid]
 
-	new <- ops[, if (mergeable[1L]) .(c.str = "M", c.len = sum(qlen))
+	new <- ops[, if (mergeable[1L]) .(c.str = "M", c.len = sum(rlen))
 		else               .(c.str = c.str, c.len = c.len),
 		by = .(listid, run)][c.len > 0L]
 
@@ -61,7 +68,8 @@ smooth.cigar = function(alignments = NULL, smooth.thresh = 50){
 	new.cigar <- agg$cigar[match(seq_len(nrow(cigars.dt)), agg$listid)]
 
 	stopifnot(!anyNA(new.cigar))
-	stopifnot(all(cigarWidthAlongQuerySpace(new.cigar) == mcols(alignments)$qwidth))
+	stopifnot(all(cigarWidthAlongReferenceSpace(new.cigar) ==
+		cigarWidthAlongReferenceSpace(cigars.dt$cigar)))
 
 	# re-map back to alignments
 	new.alignments <- copy(alignments)
@@ -76,17 +84,28 @@ smooth.cigar = function(alignments = NULL, smooth.thresh = 50){
 #'
 #' @description
 #' taken from alignments2gg, spits out intermediate gWalk object w/ nodes + edges lifted to ref
-#' coords
+#' coords. With `ignore.overlaps = TRUE`, two segments that follow each other in a read, on the same
+#' chromosome and strand, whose read ranges overlap and that put the shared read bases on the same
+#' reference bases (within `join.tol` bp) are joined into one segment, so that overlapping
+#' alignment records along one stretch do not step back; other overlaps (junctions, fold-backs)
+#' stay as they are.
 #'
 #' @param alignments GRanges or GRangesList of pooled reads
 #' @param ignore.overlaps (default = T) logical for whether to ignore overlaps in alignments when
 #' lifting to reference
 #' @param drop (default = 0) integer for dropping nodes in read space
 #' @param verbose (default = T)
+#' @param join.tol (default = 50) single number, bp: with `ignore.overlaps = TRUE`, the tolerance
+#' for "same placement". For '+' records the next record's reference start, and for '-' records its
+#' reference end, must lie within `join.tol` bp of where the shared read bases would place it. The
+#' default of 50 bp matches the 50 bp threshold of [smooth.cigar()]. Read positions after
+#' [smooth.cigar()] are off by (small deletions - small insertions), so the two rarely agree
+#' exactly; a negative value joins nothing.
 #' @return gWalk object with nodes and edges lifted to reference coordinates
 #' @author Marcin Imielinski, Joe DeRose, Xiaotong Yao, Andrew Ma
 #' @export
-alignments2gw = function(alignments, drop = 0, ignore.overlaps = TRUE, verbose = TRUE){
+alignments2gw = function(alignments, drop = 0, ignore.overlaps = TRUE, verbose = TRUE,
+	join.tol = 50){
 
 	if (inherits(alignments, 'GRangesList') | inherits(alignments, 'CompressedGRangesList')){
 		alignments = grl.unlist(alignments)
@@ -95,6 +114,9 @@ alignments2gw = function(alignments, drop = 0, ignore.overlaps = TRUE, verbose =
 	if (!inherits(alignments, 'GRanges') ||
 		!all(c('qname', 'cigar', 'flag') %in%  names(values(alignments))))
 		stop('alignments input must be GRanges with fields $qname $cigar and $flag')
+
+	if (!is.numeric(join.tol) || length(join.tol) != 1 || is.na(join.tol))
+		stop('join.tol must be a single non-NA number (bp)')
 
 	if (verbose)
 		message('making cgChain')
@@ -145,12 +167,75 @@ alignments2gw = function(alignments, drop = 0, ignore.overlaps = TRUE, verbose =
 		new.grr.dt <- new.grr.dt[!duplicated(new.grr.dt$link.id)]
 		# ensure order is preserved
 		new.grr.dt <- new.grr.dt[order(new.grr.dt$qname, new.grr.dt$links.x.ranges.start)]
+		# each segment keeps its full reference range, so where two records align the same read
+		# bases to the same reference bases the walk would step back by the overlap: join those
+		new.grr.dt <- join_same_placement(new.grr.dt, tol = join.tol, verbose = verbose)
 		grr <-  dt2gr(new.grr.dt)
 	}
 
 	grw <- gW(grl = split(grr, grr$qname))
 
 	return(grw)
+}
+
+#' Join consecutive segments of a read that put the same read bases on the same reference bases
+#'
+#' Helper of [alignments2gw()]. `dt` has one row per alignment link: seqnames, start, end and strand
+#' are its reference range, links.x.ranges.start/end its read range (read orientation; a link is
+#' one M run, so both ranges have the same width); rows are ordered by qname and read start. A row
+#' is joined to the segment before it (the previous row, or the run of rows already joined) when
+#' both are on the same read, chromosome and strand, the read ranges overlap
+#' (o > 0, o = read bases from the row's first base to the segment's last base) and the row's
+#' reference range starts where the segment puts that first base: on '+', start = segment end -
+#' o + 1; on '-', end = segment start + o - 1; each within `tol` bp. A joined segment spans the
+#' reference and read ranges of its rows, and keeps the other columns of its first row. All other
+#' rows are left as they are: other chromosome or strand (e.g. fold-backs), no read overlap (e.g.
+#' a tandem duplication junction), or a reference step that the read overlap does not explain.
+#'
+#' Known limit: the overlap and the placement are computed from the smoothed read coordinates, so a
+#' long record's net small indels shift the expected placement (a same-placement continuation after
+#' a record with many net deletions can be missed; it then stays as a step-back). Only the previous
+#' row (or the segment being built) is compared, so a record that sorts between two same-placement
+#' records blocks their join.
+#' @noRd
+join_same_placement <- function(dt, tol = 50, verbose = TRUE) {
+	n <- nrow(dt)
+	if (n < 2)
+		return(dt)
+	qn  <- dt$qname
+	chr <- as.character(dt$seqnames)
+	str <- as.character(dt$strand)
+	qs  <- dt$links.x.ranges.start; qe <- dt$links.x.ranges.end
+	rs  <- dt$start; re <- dt$end
+	grp <- integer(n)
+	grp[1] <- 1L
+	cq <- qe[1]; cs <- rs[1]; ce <- re[1]  # current segment: last read base, reference start, end
+	for (i in 2:n) {
+		o <- cq - qs[i] + 1
+		join <- qn[i] == qn[i - 1] && chr[i] == chr[i - 1] && str[i] == str[i - 1] && o > 0 &&
+			abs(if (str[i] == "-") re[i] - (cs + o - 1) else rs[i] - (ce - o + 1)) <= tol
+		if (join) {
+			grp[i] <- grp[i - 1]
+			cq <- max(cq, qe[i]); cs <- min(cs, rs[i]); ce <- max(ce, re[i])
+		} else {
+			grp[i] <- grp[i - 1] + 1L
+			cq <- qe[i]; cs <- rs[i]; ce <- re[i]
+		}
+	}
+	if (verbose)
+		message('>>> joined ', n - grp[n], ' segment(s) to the one before (same reference placement)')
+	if (grp[n] == n)
+		return(dt)
+	# one row per segment: the first row, with the union of its rows' reference and read ranges
+	span <- data.table(grp, rs, re, qs, qe)[, .(rs = min(rs), re = max(re),
+		qs = min(qs), qe = max(qe)), by = grp]
+	out <- dt[!duplicated(grp)]
+	out[, `:=`(start = span$rs, end = span$re,
+		links.y.ranges.start = span$rs, links.y.ranges.end = span$re,
+		links.y.ranges.width = span$re - span$rs + 1L,
+		links.x.ranges.start = span$qs, links.x.ranges.end = span$qe,
+		links.x.ranges.width = span$qe - span$qs + 1L)]
+	out
 }
 
 
@@ -178,7 +263,10 @@ get.readL <- function(reads){
 	# Get read length distribution and average read length
 	reads.gr <- reads.gr[!is.na(mcols(reads.gr)$qwidth)]      # first remove NA qwidth entries
 	u.reads.gr <- reads.gr[!duplicated(mcols(reads.gr)$qname)]    # dedup by qname
-	read.lengths <- mcols(u.reads.gr)$qwidth
+	# a read's length is the longest of its records (a secondary alignment can carry no
+	# sequence, qwidth 0)
+	read.lengths <- as.vector(tapply(mcols(reads.gr)$qwidth, mcols(reads.gr)$qname, max)[
+		as.character(mcols(u.reads.gr)$qname)])
 	mean.read.length <- mean(read.lengths)
 
 	read.lengths.ls <- read.lengths
@@ -247,14 +335,20 @@ get.freeze <- function(gg){
 #' @param return.gw logical, if TRUE returns a new gWalk object, if FALSE returns a list of mapped
 #' snode.id's
 #' @param minsize minimum size of a node to be included in the output
+#' @param cuts (default = NULL) optional graph cuts with a `snap.win` column
+#' (`disjoin_graph()$dis.bps`, see [read_snap_windows()]); if given, the junction-side ends of the
+#' read segments are first snapped onto them ([snap_read_ends()]). NULL maps the read coordinates
+#' as they are.
 #' @return list of mapped snode.id's or a new gWalk object
 #' @author Andrew Ma
 #' @export
-map.fine <- function(gws, gg, minsize=0, return.gw = TRUE){
+map.fine <- function(gws, gg, minsize=0, return.gw = TRUE, cuts = NULL){
 	if(!inherits(gws, 'gWalk')) stop("gws must be a gWalk object")
 	if(!inherits(gg, 'gGraph')) stop("gg must be a gGraph object")
 
 	qq <- grl.unlist(gws$grl)     # coarse nodes, grl.ix = read walk, grl.iix = node in walk
+	# move junction-side read ends onto their graph cut
+	if (!is.null(cuts)) qq <- snap_read_ends(qq, cuts)
 
 	ov <- gr.findoverlaps(qq, gg$nodes$gr, ignore.strand = TRUE)    # we ignore gg's strands
 
@@ -291,6 +385,138 @@ map.fine <- function(gws, gg, minsize=0, return.gw = TRUE){
 	return(out)
 }
 
+
+#' Snap the junction-side ends of read segments onto graph cuts
+#'
+#' A read's segments are joined by read junctions. Each segment end that sits at such a junction
+#' (the end of segment k < K and the start of segment k > 1, in read orientation) defines a
+#' breakpoint in the `Junction$breakpoints` convention ('cut after'): a start-side end s gives
+#' s - 1, an end-side end e gives e. As in [jct.filter()], the breakpoint is matched to the nearest
+#' anchor cut on the same sequence (cuts with `snap.win = NA`, i.e. read-derived novel cuts, are
+#' left out of the search); if it lies within that anchor's `snap.win` bp, the read end is moved
+#' onto the cut (start-side s -> cut + 1, end-side e -> cut). An end is left alone if moving it
+#' would empty the segment. Read ends that are not at a read junction are never moved. Breakpoints
+#' that jct.filter absorbed into a precise anchor but lie more than `snap.win` bp from it (possible
+#' only when `snap.precise` < `snap`; both are 100 by default) are deliberately not moved: they keep
+#' their partial node.
+#'
+#' JaBbA graphs place '+' breakends 1 bp after the VCF POS (JaBbA's karyograph cuts after p on both
+#' strands), while read alignments follow the VCF position; snapping absorbs this.
+#'
+#' Only anchors whose breakend orientation matches the read end's side are searched: a start-side
+#' end snaps only to the cut of a '+' breakend (a segment that starts right after the cut), an
+#' end-side end only to the cut of a '-' breakend (a segment that ends at the cut). The orientation
+#' is the anchor cut's strand: the anchors of [disjoin_graph()] are the event graph's
+#' `Junction$breakpoints`, whose strand [jct.filter()] keeps, and a cut that is the breakpoint of
+#' breakends of both orientations appears once per strand. So of two opposite-orientation anchors
+#' closer together than the window, a read end goes to the one on its own side even if the other
+#' is nearer, and if the nearest anchor on its side is beyond that anchor's window the end is left
+#' alone. An anchor with strand '*' (orientation unknown) can be reached from either side.
+#'
+#' @param qq GRanges of coarse read segments (`grl.unlist(gws$grl)`: `grl.ix` = read, `grl.iix` =
+#' order in read)
+#' @param cuts GRanges of width-1 cuts with integer column `snap.win` (bp; NA = never snap); the
+#' strand of an anchor cut is its breakend orientation ('*' = unknown)
+#' @return `qq` with snapped ranges (all metadata kept)
+#' @author Andrew Ma
+#' @keywords internal
+snap_read_ends <- function(qq, cuts) {
+	# JaBbA graphs place '+' breakends 1 bp after the VCF POS (JaBbA's karyograph cuts after p on
+	# both strands), while read alignments follow the VCF position; snapping absorbs this
+	if (is.null(cuts$snap.win)) stop("cuts need a snap.win column (see read_snap_windows())")
+	a <- cuts[!is.na(cuts$snap.win)]
+	if (!length(a) || !length(qq)) return(qq)
+	# ori: breakend orientation of the anchor ('*' = unknown)
+	A <- data.table(chr = as.character(seqnames(a)), pos = start(a),
+		win = as.numeric(a$snap.win), ori = as.character(strand(a)))
+	K <- ave(qq$grl.iix, qq$grl.ix, FUN = max)
+	st <- as.character(strand(qq))
+	s.j <- (qq$grl.iix > 1 & st == "+") | (qq$grl.iix < K & st == "-")  # junction-side start
+	e.j <- (qq$grl.iix < K & st == "+") | (qq$grl.iix > 1 & st == "-")  # junction-side end
+	chr <- as.character(seqnames(qq))
+	# bp: read breakpoints ('cut after'); side: the anchor orientation that matches the read end;
+	# returns the snapped breakpoints
+	near <- function(bp, ix, side) {
+		# only anchors on the read end's side
+		As <- unique(A[A$ori %in% c(side, "*")], by = c("chr", "pos"))
+		if (!nrow(As)) return(bp)
+		setkeyv(As, c("chr", "pos"))
+		Q <- data.table(chr = chr[ix], pos = bp, i = seq_along(bp))
+		m <- As[Q, on = c("chr", "pos"), roll = "nearest",
+			.(i = i.i, apos = x.pos, win = x.win)]
+		hit <- !is.na(m$apos) & abs(m$apos - bp[m$i]) <= m$win
+		out <- bp
+		out[m$i[hit]] <- m$apos[hit]
+		out
+	}
+	s <- start(qq)
+	e <- end(qq)
+	ns <- s
+	ne <- e
+	# a segment start meets a '+' breakend, a segment end a '-' breakend
+	if (any(s.j)) ns[s.j] <- near(s[s.j] - 1L, which(s.j), "+") + 1L
+	if (any(e.j)) ne[e.j] <- near(e[e.j], which(e.j), "-")
+	bad <- ns > ne
+	ns[bad] <- s[bad]
+	ne[bad] <- e[bad]
+	ranges(qq) <- IRanges(ns, ne, names = names(qq))
+	qq
+}
+
+
+#' Read-snapping windows for the cuts of a disjoined event graph
+#'
+#' Annotates the cuts returned by [jct.filter()] with the distance within which [snap_read_ends()]
+#' moves a read's junction-side end onto them. Only anchors (cuts that come from the event graph's
+#' ALT junctions) attract reads; read-derived novel cuts get `NA`. An anchor is *imprecise* if
+#' every ALT junction with a breakend there is flagged `IMPRECISE = TRUE` or has
+#' `EVDNC == "DSCRD"` (SV-caller VCF fields kept on the event graph's ALT edges:
+#' discordant-pair-only calls whose coordinates are approximate); it then gets `snap` bp. All other
+#' anchors, including those whose precision is unknown (no such fields), count as precise and get
+#' `snap.precise` bp.
+#'
+#' @param dis.bps GRanges of cuts from [jct.filter()] (column `anchor`; may be absent if there were
+#' no anchors)
+#' @param e.gg event gGraph whose ALT junctions gave the anchors
+#' @param snap window (bp) for imprecise anchors, normally the `snap` used to build the cuts
+#' @param snap.precise (default = 100) window (bp) for precise anchors; capped at `snap`, with a
+#' warning when the cap changes it
+#' @return `dis.bps` with logical column `precise` (NA for novel cuts) and integer column
+#' `snap.win`
+#' @author Andrew Ma
+#' @export
+read_snap_windows <- function(dis.bps, e.gg, snap, snap.precise = 100) {
+	# a wider precise window could carry a read end across a novel cut
+	if (snap.precise > snap) {
+		warning("snap.precise (", snap.precise, ") capped at snap (", snap, ")")
+		snap.precise <- snap
+	}
+	anc <- if (is.null(dis.bps$anchor)) rep(FALSE, length(dis.bps)) else
+		dis.bps$anchor %in% TRUE
+	prec <- rep(NA, length(dis.bps))
+	j <- e.gg$junctions[type == "ALT"]
+	if (length(j) && any(anc)) {
+		jd <- j$dt
+		imp <- if ("IMPRECISE" %in% names(jd)) as.logical(jd$IMPRECISE) %in% TRUE else
+			rep(FALSE, nrow(jd))
+		dsc <- if ("EVDNC" %in% names(jd)) as.character(jd$EVDNC) %in% "DSCRD" else
+			rep(FALSE, nrow(jd))
+		be <- grl.unlist(j$grl)
+		## breakend -> breakpoint as in Junction$breakpoints: '+' at q -> q - 1, '-' at
+		## q -> q
+		B <- data.table(chr = as.character(seqnames(be)),
+			pos = start(be) - (as.character(strand(be)) == "+"),
+			precise = !(imp | dsc)[be$grl.ix])[, .(precise = any(precise)),
+			by = c("chr", "pos")]
+		m <- match(paste(as.character(seqnames(dis.bps)), start(dis.bps)),
+			paste(B$chr, B$pos))
+		prec[anc] <- ifelse(is.na(m[anc]), TRUE, B$precise[m[anc]])  # unknown -> precise
+	}
+	dis.bps$precise <- prec
+	dis.bps$snap.win <- ifelse(anc,
+		ifelse(prec %in% FALSE, as.integer(snap), as.integer(snap.precise)), NA_integer_)
+	dis.bps
+}
 
 
 #' @name jaccard
@@ -351,7 +577,7 @@ jct.cluster <- function(bp, gap = 50, min.support = 3L, ignore.strand = TRUE) {
 #'
 #' @param bp GRanges of width-1 breakpoints
 #' @param anchors GRanges of width-1 breakpoints to snap onto first
-#' @param snap (default = 250) integer for maximum distance to first snap read breakpoints to
+#' @param snap (default = 100) integer for maximum distance to first snap read breakpoints to
 #' anchors
 #' @param gap (default = 50) integer for largest gap size to collapse
 #' @param min.support (default = 3) integer for minimum number of breakpoints to support a cluster
@@ -361,7 +587,7 @@ jct.cluster <- function(bp, gap = 50, min.support = 3L, ignore.strand = TRUE) {
 #' @return GRanges of collapsed breakpoints with support mcol
 #' @author Andrew Ma
 #' @export
-jct.filter <- function(bp, anchors, snap = 250, gap = 50, min.support = 3L,
+jct.filter <- function(bp, anchors, snap = 100, gap = 50, min.support = 3L,
 	ignore.strand = TRUE,
 	keep.unsupported.anchors = TRUE) {
 	b <- granges(bp)
@@ -372,7 +598,7 @@ jct.filter <- function(bp, anchors, snap = 250, gap = 50, min.support = 3L,
 	if (length(a) == 0L)                                   # no anchors -> plain collapse
 		return(jct.cluster(b, gap, min.support, ignore.strand))
 
-	## nearest anchor for each read breakpoint, then absorb those within `gap`
+	## nearest anchor for each read breakpoint, then absorb those within `snap`
 	nn  <- nearest(b, a, ignore.strand = ignore.strand)    # index into `a`, NA if none
 	d   <- rep(Inf, length(b))
 	hit <- !is.na(nn)
@@ -401,15 +627,25 @@ jct.filter <- function(bp, anchors, snap = 250, gap = 50, min.support = 3L,
 #' @param pr pair id
 #' @param eid event id (ev.id in the graph's meta$events)
 #' @param pairs.dt data.table keyed/queryable by `pair` with a `complex` column (path to gGraph rds)
-#' @param ftpad (default = 1e4) padding added to the event footprint
+#' @param ftpad (default = 1e4) minimum padding added to the event footprint (bp)
+#' @param ftpad.frac (default = 0.1) fraction of the total footprint width (all ranges summed); the
+#' pad is max(ftpad, ftpad.frac x width), the same on every range; 0 gives the fixed ftpad
 #' @return list with `e.gg` (event gGraph) and `e.gr` (padded footprint GRanges)
 #' @author Andrew Ma
 #' @export
-event_graph <- function(pr, eid, pairs.dt, ftpad = 1e4) {
+event_graph <- function(pr, eid, pairs.dt, ftpad = 1e4, ftpad.frac = 0.1) {
 	message("importing graph for ", pr, " event ", eid,"...")
 	pr.gg <- readRDS(pairs.dt[pair == pr, complex])
+	## chromosome lengths come from the graph itself (graph_seqlengths()), not from a default
+	## genome
 	e.gr <- pr.gg$meta$events[ev.id == eid]$footprint %>%
-		parse.gr(seqlengths = hg_seqlengths(chr = FALSE)) + ftpad
+		parse.gr(seqlengths = GenomeInfoDb::seqlengths(pr.gg$nodes$gr)) %>%
+		graph_seqlengths(pr.gg)
+	## pad = the larger of ftpad and ftpad.frac of the total footprint width (all ranges summed),
+	## the same pad on every range; trim() keeps it inside the chromosomes
+	pad <- max(ftpad, round(ftpad.frac * sum(as.numeric(GenomicRanges::width(e.gr)))))
+	message("footprint pad: ", pad, " bp")
+	e.gr <- GenomicRanges::trim(e.gr + pad)
 	message("disjoining event...")
 	e.gg <- pr.gg$copy$disjoin(e.gr) %&% e.gr
 	e.gg$simplify()
@@ -417,10 +653,35 @@ event_graph <- function(pr, eid, pairs.dt, ftpad = 1e4) {
 	list(e.gg = e.gg, e.gr = e.gr)
 }
 
+#' How a bam's chromosome names differ from a GRanges' ("chr" prefix)
+#'
+#' @param gr GRanges (e.g. the event footprint)
+#' @param bam path to a bam
+#' @return "none" if some seqlevel of `gr` is in the bam header (or no rule helps), "add" if the bam
+#' names are the graph names with "chr" prepended, "strip" if they are the graph names without
+#' "chr"
+#' @noRd
+chr_style <- function(gr, bam) {
+	bl <- GenomeInfoDb::seqlevels(Rsamtools::BamFile(bam))
+	gl <- as.character(unique(GenomicRanges::seqnames(gr)))
+	if (any(gl %in% bl)) return("none")
+	if (any(paste0("chr", gl) %in% bl)) return("add")
+	if (any(sub("^chr", "", gl) %in% bl)) return("strip")
+	"none"
+}
+
+#' Rename chromosome names with a style from chr_style(); `back = TRUE` undoes it
+#' @noRd
+chr_rename <- function(x, style, back = FALSE) {
+	if ((style == "add") != back) paste0("chr", x) else sub("^chr", "", x)
+}
+
 #' Read walks for an event
 #'
 #' Reads long reads overlapping the event footprint from the tumor ONT bam, smooths their cigars and
-#' converts them to a simplified gWalk (one walk per read).
+#' converts them to a simplified gWalk (one walk per read). A record that overlaps two windows of
+#' the footprint is fetched once per window; the identical copies are dropped, keeping one. The same
+#' key (qname, flag, position, strand and cigar) also drops records stored twice in the bam itself.
 #'
 #' @param pr pair id
 #' @param e.gr GRanges footprint to read
@@ -431,9 +692,42 @@ event_graph <- function(pr, eid, pairs.dt, ftpad = 1e4) {
 #' @export
 read_walk <- function(pr, e.gr, pairs.dt, pad = 50) {
 	message("importing reads...")
-	e.r  <- read.bam(pairs.dt[pair == pr, tumor_bam_ont], gr = e.gr,
+	bam  <- pairs.dt[pair == pr, tumor_bam_ont]
+	sty  <- chr_style(e.gr, bam)  # graph and bam may differ in the "chr" prefix
+	q.gr <- e.gr
+	if (sty != "none")
+		GenomeInfoDb::seqlevels(q.gr) <- chr_rename(GenomeInfoDb::seqlevels(q.gr), sty)
+	e.r  <- read.bam(bam, gr = q.gr,
 		stripstrand = FALSE, isPaired = FALSE, pairs.grl = FALSE,
 		ignore.indels = FALSE, tag = c("SA"))
+	## read.bam() fetches each window of q.gr on its own, so a record that overlaps two windows
+	## comes back twice (identical copies) and would put its segments twice into the read's walk:
+	## keep one copy. The same key also drops records stored twice in the bam itself and, with
+	## stripstrand = FALSE, the double fetches of opposite-strand windows. The key is the whole
+	## record, not the read name (a read's primary and supplementary records share the name and
+	## are all kept); end() is not in the key because read.bam's end ignores '='/'X' cigar ops.
+	if (length(e.r)) {
+		dup <- duplicated(data.table(qname = e.r$qname, flag = e.r$flag,
+			seqnames = as.character(GenomicRanges::seqnames(e.r)),
+			start = GenomicRanges::start(e.r),
+			strand = as.character(GenomicRanges::strand(e.r)), cigar = e.r$cigar))
+		message("dropping ", sum(dup),
+			" duplicate record(s) (same qname, flag, position, strand and cigar)")
+		e.r <- e.r[!dup]
+	}
+	## the reads go back to the graph's naming, so everything downstream sits in graph names
+	if (sty != "none")
+		GenomeInfoDb::seqlevels(e.r) <- chr_rename(GenomeInfoDb::seqlevels(e.r), sty,
+			back = TRUE)
+	## reads with no sequence at all (e.g. a minimap2 secondary alignment, SEQ '*') have length
+	## 0: drop them
+	if (length(e.r)) {
+		qmax <- tapply(e.r$qwidth, e.r$qname, function(w) max(w, na.rm = TRUE))
+		zero <- names(qmax)[is.finite(qmax) & qmax == 0]
+		message("dropping ", length(zero), " zero-length read(s) (no sequence) of ",
+			length(qmax))
+		e.r <- e.r[!e.r$qname %in% zero]
+	}
 	e.rs <- smooth.cigar(e.r, smooth.thresh = pad)
 	message("converting to walks...")
 	e.gw <- alignments2gw(e.rs, ignore.overlaps = TRUE)$simplify(by = "qname")
@@ -447,25 +741,32 @@ read_walk <- function(pr, e.gr, pairs.dt, pad = 50) {
 #'
 #' @param e.gg event gGraph
 #' @param e.gw read gWalk
-#' @param snap integer, max distance to snap read breakpoints to event-graph anchors
+#' @param snap integer, max distance to snap read breakpoints to event-graph anchors; also the
+#' read-end snapping window of imprecise anchors (see [read_snap_windows()])
 #' @param pad (default = 50) gap used to cluster novel breakpoints
-#' @return list with `e.dis` (disjoined gGraph) and `dis.bps` (GRanges of breakpoints with `support`
-#' and `anchor`)
+#' @param snap.precise (default = 100) read-end snapping window (bp) of precise anchors (see
+#' [read_snap_windows()]); does not change the cuts
+#' @param min.support (default = 3) minimum number of read breakpoints that make a novel
+#' breakpoint (one away from every anchor), passed to [jct.filter()]
+#' @return list with `e.dis` (disjoined gGraph) and `dis.bps` (GRanges of breakpoints with
+#' `support`, `anchor`, `precise` and `snap.win`)
 #' @author Andrew Ma
 #' @export
-disjoin_graph <- function(e.gg, e.gw, snap, pad = 50) {
+disjoin_graph <- function(e.gg, e.gw, snap, pad = 50, snap.precise = 100, min.support = 3L) {
 	e.r.gg  <- e.gw$graph
 	message("filtering junctions...")
 	dis.bps <- jct.filter(bp = gr.start(e.r.gg$junctions[type == "ALT"]$breakpoints),
 		anchors = gr.start(e.gg$junctions[type == "ALT"]$breakpoints),
 		snap = snap,
-		gap = pad, min.support = 3, ignore.strand = TRUE,
+		gap = pad, min.support = min.support, ignore.strand = TRUE,
 		keep.unsupported.anchors = TRUE)
 	new.bps.n <- sum(mcols(dis.bps)$anchor==F)
 	message(paste0("introducing ",new.bps.n," new breakpoints..."))
 	dis.nodes <- gr.breaks(bps = dis.bps, query = e.gg$nodes$gr) %>%
 		gr.stripstrand %>% .[, c()]
 	e.dis <- edgefix(gg = e.gg$copy$disjoin(dis.nodes))
+	# for map_reads()
+	dis.bps <- read_snap_windows(dis.bps, e.gg, snap = snap, snap.precise = snap.precise)
 	list(e.dis = e.dis, dis.bps = dis.bps)
 }
 
@@ -500,13 +801,22 @@ sample_kars <- function(e.dis, n = 1e3, seed = 1, freeze = TRUE) {
 #' @param e.gw read gWalk
 #' @param e.dis disjoined gGraph
 #' @param minsize (default = 0) minimum node width kept
+#' @param dis.bps (default = NULL) cuts of the disjoined graph (`disjoin_graph()$dis.bps`, with
+#' `snap.win`); needed for read-end snapping
+#' @param snap.reads (default = TRUE) snap the junction-side ends of the read segments onto their
+#' anchor cut before mapping ([snap_read_ends()]); FALSE, or `dis.bps = NULL`, maps the read
+#' coordinates as they are (the behaviour before snapping existed)
 #' @return list with `gw` (mapped gWalk), `snodes` (list of signed node ids per read) and `words`
 #' (list of 'a|b|c' strings per read)
 #' @author Andrew Ma
 #' @export
-map_reads <- function(e.gw, e.dis, minsize = 0) {
-	message("mapping read nodes to disjoined graph, dropping nodes < ", minsize, "bp...")
-	e.map.gw     <- map.fine(e.gw, e.dis, minsize = minsize, return.gw = TRUE)
+map_reads <- function(e.gw, e.dis, minsize = 0, dis.bps = NULL, snap.reads = TRUE) {
+	cuts <- if (isTRUE(snap.reads) && !is.null(dis.bps)) dis.bps else NULL
+	if (!is.null(cuts) && is.null(cuts$snap.win))
+		stop("dis.bps has no snap.win column: annotate it with read_snap_windows() or use snap.reads = FALSE")
+	message("mapping read nodes to disjoined graph, dropping nodes < ", minsize, "bp",
+		if (!is.null(cuts)) ", snapping read junction ends to anchors", "...")
+	e.map.gw     <- map.fine(e.gw, e.dis, minsize = minsize, return.gw = TRUE, cuts = cuts)
 	message("getting words...")
 	e.map.snodes <- lapply(e.map.gw$grl, function(gr) gr$map.snode.id)
 	names(e.map.snodes) <- e.map.gw$dt$name
@@ -615,12 +925,16 @@ load_event <- function(pr, eid, prdt){
 #' @param PAD (default = 50) bp tolerance for ALT-junction-spanning reads
 #' @param seed (default = NULL) if not NULL, set.seed(seed) right before the sampled-read null
 #' distribution
+#' @param support.th (default = 1e-12) probability above which a word counts as produced by a
+#' karyotype; words a karyotype does not produce only get the background pseudocount (1e-10
+#' counts, i.e. ~1e-16 after normalising)
 #' @return one-row data.table of scalar summaries (comp.llr, samp.* means/sds, error_rate, N.mapped,
-#' ...)
+#' ...); N.mapped = number of observed reads whose word karyotype a or b produces (probability >
+#' support.th), the size of each sampled read set
 #' @author Andrew Ma
 #' @export
 compare_kars_data <- function(pr, eid, prdt, rank.a = 1, rank.b = -1,
-	OUTDIR, NSAMP = 1000, PAD = 50, seed = NULL) {
+	OUTDIR, NSAMP = 1000, PAD = 50, seed = NULL, support.th = 1e-12) {
 	# Note: NSAMP and PAD here are defaults for the sampled-read LLR distribution and the
 	# ALT-junction-spanning read selection
 	# (They are distinct from the $nsamp and $pad specified in the config)
@@ -685,8 +999,8 @@ compare_kars_data <- function(pr, eid, prdt, rank.a = 1, rank.b = -1,
 	}
 
 	## ------------------------- sampled read null distributions ---------------------------- ##
-	# number of reads that actually mapped to the disjoin graph (choose from kar a)
-	N.mapped <- e$e.ll.dt$observed[ia] - e$e.ll.dt$unmapped[ia]
+	# observed reads whose word kar a or kar b produces (rest have background probability only)
+	N.mapped <- sum((p > support.th | q > support.th)[unlist(e$map$words)])
 	message("sampling ", NSAMP, " read sets of size ", N.mapped, "...")
 	ll <- function(s) c(a = sum(log(p[s])), b = sum(log(q[s])))
 	if (!is.null(seed)) set.seed(seed)
@@ -736,11 +1050,23 @@ compare_kars_data <- function(pr, eid, prdt, rank.a = 1, rank.b = -1,
 #' @param minsize (default = 0) minimum node width
 #' @param N_WALKS (default = 100) karyotypes sampled per graph
 #' @param seed (default = 1) random seed
+#' @param snap (default = 100) read-end snapping window of the event's imprecise anchors; should be
+#' the `snap` the event was built with (see [read_snap_windows()]); callers that don't pass snap /
+#' snap.precise / snap.reads rely on these defaults matching the settings the event was built with.
+#' A warning is given if the stored disjoin has `snap.win` windows that differ from the recomputed
+#' ones
+#' @param snap.precise (default = 100) read-end snapping window of the event's precise anchors
+#' @param snap.reads (default = TRUE) snap the junction-side read ends onto the event's own anchor
+#' cuts (`dis.bps` of the stored disjoin; windows recomputed with [read_snap_windows()], so
+#' disjoins stored without `snap.win` work) before mapping the reads onto the union partition, as
+#' [map_reads()] does in [build_event()]. FALSE maps the raw read coordinates (the behaviour before
+#' snapping existed).
 #' @return list with `summary` (data.table), the saved file paths and `multi.kar.doc`
 #' @author Andrew Ma
 #' @export
 score_others <- function(pr, eid, prdt, pairs.dt, PLOTDIR, OUTDIR,
-	rank.self = 1, minsize = 0, N_WALKS = 100, seed = 1){
+	rank.self = 1, minsize = 0, N_WALKS = 100, seed = 1,
+	snap = 100, snap.precise = 100, snap.reads = TRUE){
 	if (is.character(prdt)) prdt <- readRDS(prdt)  # accept path or table, as load_event does
 	e <- load_event(pr, eid, prdt)
 	others.prs <- setdiff(prdt$pair, pr)
@@ -777,7 +1103,19 @@ score_others <- function(pr, eid, prdt, pairs.dt, PLOTDIR, OUTDIR,
 	staveRDS(master.dis, file = disgraph.path)  # save disjoined graphs
 
 	message("re-mapping reads onto union partition...")
-	map.u <- map_reads(e$e.gw, self.dis, minsize = minsize)
+	cuts <- NULL  # the event's own anchor cuts (all are node ends of self.dis)
+	if (isTRUE(snap.reads)) {
+		if (length(e$dis.bps)) {
+			cuts <- read_snap_windows(e$dis.bps, e$e.gg, snap = snap,
+				snap.precise = snap.precise)
+			if (!is.null(e$dis.bps$snap.win) &&
+				!identical(e$dis.bps$snap.win, cuts$snap.win))
+				warning("read-snapping windows differ from those stored with the event (built with another snap / snap.precise?)")
+		}
+		else message("no stored event cuts (dis.bps): read ends not snapped")
+	}
+	map.u <- map_reads(e$e.gw, self.dis, minsize = minsize, dis.bps = cuts,
+		snap.reads = !is.null(cuts))
 	obs   <- unlist(map.u$words)
 
 	message("re-sampling + ranking self karyotypes with new words...")
@@ -849,10 +1187,17 @@ score_others <- function(pr, eid, prdt, pairs.dt, PLOTDIR, OUTDIR,
 #' for one pair/event and saves the outputs (rds files + loglik csv) in cfg$outdir. Skips if all
 #' outputs exist unless force = TRUE.
 #'
+#' The settings that affect the results (cfg entries, else the function defaults) and the fastKar
+#' version are saved as `settings_<pr>_<eid>.rds` next to the outputs. Reusing outputs whose stored
+#' settings differ from `cfg` gives a warning naming the entries; outputs without stored settings
+#' are reused with a message.
+#'
 #' @param pr pair id
 #' @param eid event id
 #' @param pairs.dt pairs data.table (columns pair, complex, tumor_bam_ont)
-#' @param cfg list with outdir, snap, pad, ftpad, seed, nsamp, mc.cores, minsize
+#' @param cfg list with outdir, snap, pad, ftpad, seed, nsamp, mc.cores, minsize; optional
+#' snap.precise, snap.reads, ftpad.frac and min.support (if absent, the defaults of
+#' disjoin_graph(), map_reads() and event_graph() apply)
 #' @param force (default = FALSE) rebuild even if outputs exist
 #' @return one-row manifest data.table of output paths
 #' @author Andrew Ma
@@ -865,18 +1210,40 @@ build_event <- function(pr, eid, pairs.dt, cfg, force = FALSE) {
 		disjoin = fp("disjoin"), samp_kars = fp("samp_kars"),
 		map = fp("map"), probdists = fp("probdists"), loglik = csv)
 
+	# settings that affect the results, with the defaults the functions below would apply
+	def <- function(key, f) if (is.null(cfg[[key]])) formals(f)[[key]] else cfg[[key]]
+	settings <- list(snap = cfg$snap, pad = cfg$pad, ftpad = cfg$ftpad,
+		ftpad.frac = def("ftpad.frac", event_graph),
+		snap.precise = def("snap.precise", disjoin_graph),
+		snap.reads = def("snap.reads", map_reads),
+		min.support = def("min.support", disjoin_graph),
+		nsamp = cfg$nsamp, seed = cfg$seed, minsize = cfg$minsize,
+		version = as.character(utils::packageVersion("fastKar")))
+
 	# rerun only what's missing (force = TRUE to rebuild)
 	if (!force && all(file.exists(unlist(row[, !c("pair","ev.id")])))) {
+		if (file.exists(fp("settings"))) {
+			old <- readRDS(fp("settings"))
+			changed <- Filter(function(k) !isTRUE(all.equal(old[[k]], settings[[k]])),
+				names(settings))
+			if (length(changed))
+				warning(pr, "_", eid, ": cached outputs were built with different settings (",
+					paste(changed, collapse = ", "), "); use force = TRUE to rebuild")
+		} else message(pr, "_", eid, ": no stored settings with the cached outputs, not checked")
 		message(pr, "_", eid, ": cached, skipping")
 		return(row)
 	}
 
-	g    <- event_graph(pr, eid, pairs.dt, ftpad = cfg$ftpad)
+	# optional cfg entries, else function defaults
+	opt  <- function(keys) cfg[intersect(keys, names(cfg))]
+	g    <- do.call(event_graph, c(list(pr, eid, pairs.dt, ftpad = cfg$ftpad), opt("ftpad.frac")))
 	rd   <- read_walk(pr, g$e.gr, pairs.dt, pad = cfg$pad)
-	dj   <- disjoin_graph(g$e.gg, rd$e.gw, snap = cfg$snap, pad = cfg$pad)
+	dj   <- do.call(disjoin_graph, c(list(g$e.gg, rd$e.gw, snap = cfg$snap, pad = cfg$pad),
+		opt(c("snap.precise", "min.support"))))
 	kars <- sample_kars(dj$e.dis, n = cfg$nsamp, seed = cfg$seed, freeze = TRUE)
 	rdst <- get.readL(rd$e.rs)
-	map  <- map_reads(rd$e.gw, dj$e.dis, minsize = cfg$minsize)
+	map  <- do.call(map_reads, c(list(rd$e.gw, dj$e.dis, minsize = cfg$minsize,
+		dis.bps = dj$dis.bps), opt("snap.reads")))
 	pd  <- kar_probdists(kars, readLs = rdst$read.lengths.ls,
 		obs_words = unlist(map$words), minsize = cfg$minsize, mc.cores = cfg$mc.cores)
 	ll   <- score_kars(pd, map$words, pr, eid)
@@ -889,6 +1256,7 @@ build_event <- function(pr, eid, pairs.dt, cfg, force = FALSE) {
 	staveRDS(map, fp("map"))
 	staveRDS(pd, fp("probdists"))
 	fwrite(ll, csv)
+	staveRDS(settings, fp("settings"))
 	row
 }
 

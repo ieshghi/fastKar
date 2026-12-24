@@ -13,7 +13,9 @@ build_event(pr, eid, pairs.dt, cfg, force = FALSE)
 
 \item{pairs.dt}{pairs data.table (columns pair, complex, tumor_bam_ont)}
 
-\item{cfg}{list with outdir, snap, pad, ftpad, seed, nsamp, mc.cores, minsize}
+\item{cfg}{list with outdir, snap, pad, ftpad, seed, nsamp, mc.cores, minsize; optional
+snap.precise, snap.reads, ftpad.frac and min.support (if absent, the defaults of
+disjoin_graph(), map_reads() and event_graph() apply)}
 
 \item{force}{(default = FALSE) rebuild even if outputs exist}
 }
@@ -24,6 +26,12 @@ one-row manifest data.table of output paths
 Runs event_graph, read_walk, disjoin_graph, sample_kars, map_reads, kar_probdists and score_kars
 for one pair/event and saves the outputs (rds files + loglik csv) in cfg$outdir. Skips if all
 outputs exist unless force = TRUE.
+}
+\details{
+The settings that affect the results (cfg entries, else the function defaults) and the fastKar
+version are saved as \verb{settings_<pr>_<eid>.rds} next to the outputs. Reusing outputs whose stored
+settings differ from \code{cfg} gives a warning naming the entries; outputs without stored settings
+are reused with a message.
 }
 \author{
 Andrew Ma

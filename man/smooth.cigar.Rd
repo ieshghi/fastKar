@@ -9,14 +9,19 @@ smooth.cigar(alignments = NULL, smooth.thresh = 50)
 \arguments{
 \item{alignments}{(default = NULL) GRanges or GRangesList of pooled reads}
 
-\item{smooth.thresh}{(default = 50) integer for largest deletion size to smooth}
+\item{smooth.thresh}{(default = 50) integer for largest insertion/deletion size to smooth}
 }
 \value{
-GRanges or GRangesList of pooled reads with smoothed cigar strings
+GRanges of pooled reads with smoothed cigar strings (a GRangesList input is unlisted)
 }
 \description{
-makes a smoothed cigar by removing I's and converting D's to M's, all w/in a certain width
-threshold
+makes a smoothed cigar: every run of M/=/X ops and of I/D ops of at most \code{smooth.thresh} bp
+becomes one M op spanning the run's REFERENCE length (M + D). Small insertions are dropped and
+small deletions become M, so the alignment's reference span (and hence the reference coordinates
+downstream, e.g. in \code{\link[=alignments2gw]{alignments2gw()}}, whose gChain::cgChain takes each alignment's reference
+width from its cigar) is preserved exactly. The query length of the cigar then differs from
+\code{qwidth} by (small D - small I); only read-internal ordering uses query coordinates. Larger I/D
+and all other ops are kept as they are.
 }
 \author{
 Andrew Ma

@@ -4,7 +4,7 @@
 \alias{map_reads}
 \title{Map read walks onto a disjoined graph}
 \usage{
-map_reads(e.gw, e.dis, minsize = 0)
+map_reads(e.gw, e.dis, minsize = 0, dis.bps = NULL, snap.reads = TRUE)
 }
 \arguments{
 \item{e.gw}{read gWalk}
@@ -12,6 +12,13 @@ map_reads(e.gw, e.dis, minsize = 0)
 \item{e.dis}{disjoined gGraph}
 
 \item{minsize}{(default = 0) minimum node width kept}
+
+\item{dis.bps}{(default = NULL) cuts of the disjoined graph (\code{disjoin_graph()$dis.bps}, with
+\code{snap.win}); needed for read-end snapping}
+
+\item{snap.reads}{(default = TRUE) snap the junction-side ends of the read segments onto their
+anchor cut before mapping (\code{\link[=snap_read_ends]{snap_read_ends()}}); FALSE, or \code{dis.bps = NULL}, maps the read
+coordinates as they are (the behaviour before snapping existed)}
 }
 \value{
 list with \code{gw} (mapped gWalk), \code{snodes} (list of signed node ids per read) and \code{words}
