@@ -31,6 +31,7 @@ Imports:
     bamUtils,
     gChain,
     GenomicAlignments,
+    Rsamtools,
     data.table,
     parallel,
     Rcpp,

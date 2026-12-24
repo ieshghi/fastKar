@@ -1455,7 +1455,7 @@ minimal_readlength = function(gw1, gw2){
 }
 
 longread_kl = function(walk_x, walk_y, graph=NULL, readL=1e4, depth = 1, background = 1e-5,
-	use.nodes=use.nodes, mc.cores=1) {
+	use.nodes=NULL, mc.cores=1) {
 	if (is.null(walk_x$graph)){
 		if(is.null(graph)){
 			stop('Must provide either a gWalk object or a graph as input to function')
