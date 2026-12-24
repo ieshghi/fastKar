@@ -25,13 +25,9 @@ karyotype that best explains the observed map.
 Left: three derivative chromosomes. Right: normal chromosomes and a small circle. Rearranged
 chromosomes are orange.*
 
-**Start with the [tutorial](vignettes/tutorial.Rmd)**, which works through this toy genome and then
-the pancreatic cancer cell line HG008. To read it with its figures, clone the repository and render
-it (about 2 minutes, no GPU needed; requires `rmarkdown` and pandoc):
-
-```r
-rmarkdown::render('vignettes/tutorial.Rmd')
-```
+**Start with the [tutorial](https://ieshghi.github.io/fastKar/)**, which works through this toy genome
+and then the pancreatic cancer cell line HG008. Its source is
+[`vignettes/tutorial.Rmd`](vignettes/tutorial.Rmd).
 
 ## Install
 
