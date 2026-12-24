@@ -1,0 +1,486 @@
+---
+title: "Inferring a cancer karyotype from Hi-C with fastKar"
+output:
+  html_document:
+    theme:
+      version: 5
+      bg: "#ffffff"
+      fg: "#1f2328"
+      primary: "#257de0"
+      base_font: "system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif"
+    toc: true
+    toc_float: {collapsed: false, smooth_scroll: false}
+    toc_depth: 2
+    highlight: tango
+    self_contained: true
+---
+
+```{css, echo = FALSE}
+.main-container { max-width: 1120px; }
+h1.title { font-weight: 650; margin-bottom: 1.2rem; }
+h1:not(.title) { margin-top: 3.4rem; font-weight: 640; border-bottom: 1px solid #e4e8ec; padding-bottom: 0.4rem; }
+h2 { margin-top: 2.8rem; font-weight: 620; }
+p, li { line-height: 1.6; }
+pre { background: #f6f8fa; border: 1px solid #e4e8ec; border-radius: 6px; font-size: 0.86rem; }
+pre:not(.sourceCode):not(.r) { border-left: 3px solid #c9d1d9; background: #ffffff; }
+.figure, .figure img { max-width: 100%; }
+p.caption { color: #59636e; font-size: 0.9rem; margin-top: 0.4rem; }
+table { font-size: 0.93rem; }
+details { margin: 0.6rem 0 1rem; }
+summary { cursor: pointer; color: #59636e; }
+```
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE, fig.align = 'center', dpi = 144,
+	dev = 'png', comment = '')
+# crop = TRUE: remove white margins and shorten blank horizontal bands inside a figure
+knitr::knit_hooks$set(crop = function(before, options, envir) {
+	if (before) return()
+	for (i in seq_len(options$fig.num)) {
+		file = knitr::fig_path('.png', options, i)
+		image = png::readPNG(file)
+		ink = apply(image[, , 1:3] < 0.99, 1:2, any)
+		columns = range(which(colSums(ink) > 0))
+		rows = which(rowSums(ink) > 0)
+		gap = pmin(diff(rows), 40)
+		rows = unlist(Map(function(row, size) row - (size - 1):0, rows, c(1, gap)))
+		png::writePNG(image[rows, columns[1]:columns[2], , drop = FALSE], file)
+	}
+})
+data.table::setDTthreads(1)
+fit_minutes = readRDS(system.file('extdata/tutorial/fit.rds', package = 'fastKar'))$summary$wall_s/60
+```
+
+Short-read sequencing tells us which segments of a cancer genome are gained or lost, and which
+junctions connect them. It does not tell us how those segments are strung together into
+chromosomes. Many different **karyotypes** are consistent with the same copy numbers and the same
+junctions.
+
+fastKar chooses between them with Hi-C. From any candidate karyotype it predicts the contact map
+that karyotype would produce, and it searches for the karyotype whose prediction best explains the
+observed map.
+
+This tutorial has two parts:
+
+1. **A toy example** with only eight possible karyotypes, small enough to test every one of them.
+2. **A real genome**: chromosomes 12, 15, 16 and 17 of HG008, the Genome in a Bottle pancreatic
+   cancer cell line. There are far too many karyotypes to test here, so we search. Cytogenetics gives
+   an answer to compare with.
+
+## Setup
+
+```r
+remotes::install_github('ieshghi/fastKar')
+fastKar::install_kinf(build = 'cuda12')   # once; build = 'cpu' without an NVIDIA GPU
+```
+
+`install_kinf()` installs the Python (JAX) code that runs the search. Everything else on this page
+works without it.
+
+```{r load}
+library(fastKar)
+library(data.table)
+library(ggplot2)
+```
+
+# 1. A toy example
+
+## A genome graph
+
+Our toy genome has three chromosomes of 3 Mb, each cut into three 1 Mb segments: A-B-C, D-E-F and
+G-H-I. Three variant junctions join segment B to E, E to H, and H to B. The middle segments have
+three copies and all others two:
+
+```{r toy-graph, crop = TRUE, fig.width = 10, fig.height = 3.5, fig.cap = 'Toy genome graph. Height is copy number; red arcs are variant junctions, grey ones reference adjacencies, blue ends are chromosome ends.'}
+toy = make_threeway_repdup(regsize = 1e6)$graph
+toy_region = streduce(toy$nodes$gr)
+par(mar = c(3, 3, 1, 1))
+plot(toy$gtrack(name = ' ', y.field = 'cn', height = 10, yaxis.pretty = 3, ylab = 'copy number'),
+	toy_region, xaxis.chronly = TRUE, xaxis.unit = 1e6, xaxis.suffix = 'Mb',
+	xaxis.cex.tick = 0.7)
+```
+
+This is a **junction-balanced genome graph** (a gGnome `gGraph`), which is what short-read
+sequencing can provide. Nodes are segments of the reference genome. Edges are the adjacencies
+between them, either reference (`REF`) or variant (`ALT`). Both carry an integer copy number, and the
+copies entering a segment equal the copies leaving it, except at chromosome ends.
+
+## Its karyotypes
+
+A **karyotype** is a set of chromosomes, each one a linear or circular **walk** through the graph,
+that together use every copy of every segment and junction exactly once.
+
+The graph does not say how the junctions are combined. Take segment B, which has three copies. One
+copy is entered through the variant junction from H, and one copy is left through the variant
+junction to E. These can be the same copy, so that the two junctions lie on one chromosome (*in
+cis*), or two different copies (*in trans*). The same holds for E and H, which makes 2 x 2 x 2 = 8
+possible karyotypes. `sample.gwalks()` draws random karyotypes and drops repeats, and finds all of
+them:
+
+```{r toy-karyotypes}
+set.seed(1)
+toy_karyotypes = sample.gwalks(toy, N = 500, verbose = FALSE)
+length(toy_karyotypes)
+```
+
+Each one is a gGnome `gWalk`, which can be plotted as a track. Here are three of them:
+
+```{r toy-walks, crop = TRUE, fig.width = 10, fig.height = 8, fig.cap = 'Three of the eight karyotypes, numbered on the right. Touching segments, and segments connected by a black line, belong to the same chromosome. Normal chromosomes are grey, rearranged ones orange.'}
+walk_track = function(i) {
+	walks = toy_karyotypes[[i]]$copy
+	normal = sapply(walks$snode.id, function(nodes) all(diff(nodes) == 1)) & !walks$dt$circular
+	walks$set(col = ifelse(normal, 'grey75', '#f47230'), name = ' ')
+	walks$gtrack(name = i, height = 30)
+}
+par(mar = c(3, 1, 0, 1))
+plot(do.call(c, lapply(c(8, 7, 2), walk_track)), toy_region, xaxis.chronly = TRUE,
+	xaxis.unit = 1e6, xaxis.suffix = 'Mb', xaxis.cex.tick = 0.7)
+```
+
+In karyotype 2 all three pairs of junctions are *in trans*, which gives three derivative
+chromosomes. In karyotype 7 the two junctions of segment B are *in cis*, on one longer derivative
+chromosome. In karyotype 8 all pairs are *in cis*: every chromosome is normal, and the three
+junctions form a small circle. These are very different genomes, yet their copy numbers and
+junctions are identical.
+
+## Can long reads tell them apart?
+
+A useful measure is the **KL divergence**: the average log-likelihood ratio between two karyotypes
+when the first of them is true. If it is zero, no amount of that kind of data separates them. Here
+it is for every pair of the eight karyotypes, with long reads of increasing length at 1x depth:
+
+```{r toy-kl, fig.width = 4.2, fig.height = 2.8, fig.cap = 'KL divergence of long reads at 1x depth, for all 56 ordered pairs of karyotypes. Many curves coincide because the toy genome is symmetric.'}
+curves = CJ(first = 1:8, second = 1:8,
+	read_length = c(1e5, 1e6, 1.1e6, 1.2e6, 1.35e6, 1.5e6, 1.75e6, 2e6))
+curves = curves[first != second]
+curves[, KL := longread_kl(toy_karyotypes[[first]], toy_karyotypes[[second]],
+	readL = read_length, depth = 1), by = .(first, second, read_length)]
+
+ggplot(curves, aes(read_length, KL)) +
+	geom_line(aes(group = paste(first, second), color = 'karyotype pair',
+		linetype = 'karyotype pair')) +
+	geom_vline(aes(xintercept = 1e6, color = 'segment length', linetype = 'segment length'),
+		key_glyph = 'path') +
+	scale_color_manual(name = NULL, values = c('#257de0', 'grey40')) +
+	scale_linetype_manual(name = NULL, values = c('solid', 'dashed')) +
+	scale_x_log10(breaks = c(1e5, 3e5, 1e6, 2e6),
+		labels = c('100 kb', '300 kb', '1 Mb', '2 Mb')) +
+	labs(x = 'read length', y = 'KL divergence') +
+	theme_classic(base_size = 11)
+```
+
+To tell *cis* from *trans*, a read has to span a whole 1 Mb segment and see the junctions on both
+of its sides. Reads up to that length carry no information about any pair. Most long reads are far
+shorter than this, so we need a signal with a longer range.
+
+## Predicting Hi-C from a karyotype
+
+Hi-C counts contacts between pairs of loci. Contacts become rarer with distance, but slowly, so
+they still connect loci that are many megabases apart on the same chromosome.
+
+`forward_simulate()` predicts the Hi-C map of a karyotype. Each walk folds independently, and its
+contacts decay with distance measured *along the walk*, not along the reference. The contacts of
+all walks are then summed in reference coordinates, on top of a low background of contacts between
+different molecules. The prediction can be compared directly to an observed map.
+
+```{r toy-maps, crop = TRUE, fig.width = 6, fig.height = 8.6, out.width = '49%', fig.show = 'hold', fig.cap = 'Expected Hi-C maps of karyotypes 2 (left) and 8 (right) at 1x depth in 100 kb bins, above their chromosomes. Triangles are contacts within a chromosome, squares contacts between two chromosomes. Colors saturate at 5 contacts.'}
+toy_maps = lapply(toy_karyotypes, forward_simulate, target_region = toy_region,
+	pix.size = 1e5, depth = 1)
+contact_colors = c('white', '#fdd0b1', '#f0603a', '#a50f15', '#3b0007')
+
+for (i in c(2, 8)) {
+	map_track = toy_maps[[i]]$gtrack(name = 'Hi-C', colormap = contact_colors, cmap.min = 0,
+		cmap.max = 5, height = 90)
+	par(mar = c(3, 1, 0, 1))
+	plot(c(walk_track(i), map_track), toy_region, xaxis.chronly = TRUE, xaxis.unit = 1e6,
+		xaxis.suffix = 'Mb', xaxis.cex.tick = 0.7)
+}
+```
+
+The maps differ mainly in the contacts *between* chromosomes. A derivative chromosome connects long
+stretches of two chromosomes, whereas the circle only connects the three middle segments to each
+other.
+
+## Finding the true karyotype with Hi-C
+
+Now the inverse problem. We pick a true karyotype, simulate a noisy Hi-C experiment from it at only
+0.1x depth, and score all eight candidates. The score is the **negative log-likelihood** (NLL) of
+the observed counts, with negative binomial noise. Lower is better.
+
+```{r toy-fit, fig.width = 4.2, fig.height = 2.8, fig.cap = 'NLL of the eight candidate karyotypes. The arrow points to the true one.'}
+expected = lapply(toy_karyotypes, forward_simulate, target_region = toy_region,
+	pix.size = 1e5, depth = 0.1)
+truth = 2
+set.seed(1)
+observed = make_noisymap(expected[[truth]])[[1]]
+toy_nll = sapply(expected, function(map) compmaps(observed, map, ifsum = TRUE))
+
+ggplot(data.table(NLL = toy_nll), aes(NLL)) +
+	geom_histogram(binwidth = 5, center = toy_nll[truth], fill = 'grey70', color = 'white') +
+	annotate('segment', x = toy_nll[truth], xend = toy_nll[truth], y = 1.8, yend = 1.1,
+		color = '#d62828', arrow = arrow(length = unit(0.08, 'inches'))) +
+	annotate('text', x = toy_nll[truth], y = 1.95, label = 'true karyotype', hjust = 0.2) +
+	scale_y_continuous(breaks = 0:3, expand = expansion(c(0, 0.1))) +
+	labs(y = 'karyotypes') +
+	theme_classic(base_size = 11)
+```
+
+The true karyotype has the lowest NLL. This is all there is to the method: propose karyotypes,
+predict their Hi-C, and keep the one that explains the data best. A real genome adds two
+difficulties. The candidates can no longer be listed, so we have to search. And the model is only an
+approximation of the data, whereas here the data came from the model itself.
+
+# 2. A real genome: HG008
+
+HG008 is a cell line from a patient with pancreatic ductal adenocarcinoma, sequenced by the Genome in
+a Bottle (GIAB) consortium together with matched normal tissue. The data were published by
+[McDaniel et al. (2025)](https://doi.org/10.1038/s41597-025-05438-2), and include short reads, long
+reads, Hi-C and a cytogenetic karyotype. The structural variants were published as a benchmark with
+the assembled genome by [Wagner et al. (2026)](https://doi.org/10.64898/2026.05.01.722316). We use the
+Hi-C map, the short reads and the structural variants, and keep the cytogenetic karyotype to compare
+with at the end.
+
+The package contains the two inputs we need, for chromosomes 12, 15, 16 and 17:
+
+```{r load-hg008}
+example_file = function(name) system.file('extdata/tutorial', name, package = 'fastKar')
+gg = readRDS(example_file('graph.rds'))
+hic = readRDS(example_file('hic_300kb.rds'))
+```
+
+`gg` is a genome graph, inferred by [JaBbA](https://doi.org/10.1016/j.cell.2020.08.006) from
+short-read coverage and junctions. `hic` holds the raw Hi-C contact counts in 300 kb bins (a GxG
+`gMatrix`).
+
+## The genome graph
+
+```{r graph-plot, crop = TRUE, fig.width = 10, fig.height = 3.5, fig.cap = 'Genome graph of HG008 chromosomes 12, 15, 16 and 17. Height is copy number; red arcs are variant junctions, grey ones reference adjacencies, blue ends are chromosome ends.'}
+region = streduce(gg$nodes$gr)   # the four whole chromosomes
+par(mar = c(3, 3, 1, 1))
+plot(gg$gtrack(name = ' ', height = 10, yaxis.pretty = 3, ylab = 'copy number'), region,
+	xaxis.chronly = TRUE, xaxis.unit = 1e6, xaxis.suffix = 'Mb', xaxis.cex.tick = 0.7)
+```
+
+```{r graph-edges}
+gg$edges$dt[, .(junctions = .N), by = type]
+gg$edges$dt[type == 'ALT', .(junctions = .N), by = class]
+```
+
+`r gg$edges$dt[class == 'TRA-like', .N]` junctions join different chromosomes. Most of the others
+are small tandem duplications.
+
+## The karyotype space
+
+As in the toy example, there is a choice wherever a segment has more than one copy: a permutation
+decides which copy on the left continues into which copy on the right.
+
+```{r space}
+copies = gg$nodes$dt$cn
+sum(copies > 1)            # segments where there is a choice
+prod(factorial(copies))    # number of permutations
+```
+
+Many permutations give the same karyotype, but the space is still large:
+
+```{r sample}
+set.seed(1)
+random = sample.gwalks(gg, N = 1e4, return.gw = FALSE, verbose = FALSE)
+length(random)
+```
+
+Almost every one of the 10,000 draws was new. All of these karyotypes fit the sequencing data
+equally well. Here are two of them:
+
+```{r two-karyotypes, fig.width = 9, fig.height = 3.4, fig.show = 'hold', fig.cap = 'Two random karyotypes of the same genome graph. Each row is a chromosome, colored by reference chromosome; triangles mark centromeres. Walks shorter than 1 Mb are not drawn.'}
+set.seed(4)
+candidates = sample.gwalks(gg, N = 20, verbose = FALSE)
+karyogram_gw(candidates[[3]], min.walk = 1e6, title = 'One random karyotype')
+karyogram_gw(candidates[[4]], min.walk = 1e6, title = 'Another random karyotype')
+```
+
+## Scoring karyotypes
+
+Two numbers describe the Hi-C library, and are held fixed for all karyotypes:
+
+- `depth`, the sequencing depth;
+- `alpha`, the background fraction, which sets the overall rate of *trans* contacts. (The toy example
+  used the default, fitted to the normal cell line GM12878.) The background
+  of each bin follows from a conservation principle: every base pair makes the same total number of
+  contacts, whichever molecule it lies on.
+
+Both are estimated from the genome-wide map (see [Using your own data](#own-data)). For this library:
+
+```{r library}
+depth = 34.14
+alpha = 0.2003
+
+predict_hic = function(karyotype) {
+	forward_simulate(karyotype, target_region = region, pix.size = 3e5,
+		depth = depth, alpha = alpha)
+}
+```
+
+Candidates are scored as before, leaving out bins in poorly mappable sequence:
+
+```{r score}
+mappable = kept_bins(hic$gr, build = 'hg38')
+nll = function(karyotype) {
+	compmaps(hic, predict_hic(karyotype), mask = mappable, ifsum = TRUE)
+}
+random_nll = sapply(candidates, nll)
+summary(random_nll)
+```
+
+The random karyotypes, indistinguishable by sequencing, have very different likelihoods given
+Hi-C.
+
+## Inferring the karyotype
+
+Trying karyotypes at random is not enough: the best one is unlikely to be among them.
+`infer_karyotype()` searches instead, by Markov chain Monte Carlo. Each step swaps the connections
+of two copies of one segment, computes the exact change in NLL, and accepts or rejects the swap.
+Every state visited is a valid karyotype of the graph.
+
+We run 16 independent chains, each from a different random karyotype:
+
+```{r infer, eval = FALSE}
+fit = infer_karyotype(gg, hic = hic, depth = depth, alpha = alpha, pix.size = 3e5,
+	chains = 16, steps = 1000, block = 100, topk = 3, history_every = 1, seed = 1)
+```
+
+This took `r round(fit_minutes, 1)` minutes on one GPU. The result is stored with the package:
+
+```{r stored-fit}
+fit = readRDS(example_file('fit.rds'))
+fit$summary$best_nll
+```
+
+### Did the search converge?
+
+Agreement between chains that started from different karyotypes is the main check.
+
+```{r convergence, fig.width = 8, fig.height = 4, fig.cap = 'NLL of each chain above the lowest NLL found, for the 16 chains. The vertical axis is logarithmic, offset by 1.'}
+history = copy(fit$history)
+history[, excess := nll - min(nll)]
+ggplot(history, aes(steps + 1, excess + 1, group = chain)) +
+	geom_line(color = '#257de0', alpha = 0.45, linewidth = 0.5) +
+	scale_x_log10() +
+	scale_y_log10(labels = scales::comma) +
+	labs(x = 'step', y = 'NLL above the best + 1') +
+	theme_minimal(base_size = 13) +
+	theme(panel.grid.minor = element_blank())
+```
+
+```{r convergence-table}
+final = history[steps == max(steps)]
+summary(final$excess)
+min(random_nll) - fit$summary$best_nll   # best of the 20 random karyotypes
+```
+
+The chains settle on two nearby levels, all within `r ceiling(max(final$excess))` NLL units of the best, after starting up to
+`r format(round(max(history[steps == 0]$excess)), big.mark = ',')` away. Both levels
+contain the same six chromosomes. They differ only in which chromosome carries the extra copy of a
+few small tandem duplications. For this example, 5,000
+steps give the same best karyotype. If chains level off at values that are far apart, run more `steps`.
+
+## The inferred karyotype
+
+```{r best, fig.width = 9, fig.height = 3.6, fig.cap = 'Inferred karyotype. Arrows in the labels give the orientation of each segment.'}
+best = embedloops(fit$gw)
+karyogram_gw(best, min.walk = 1e6)
+```
+
+`embedloops()` tidies the result. A small tandem duplication can be written either in place or as a
+separate small circle, and at 300 kb resolution the two are practically the same. `embedloops()`
+puts such circles back into a chromosome that carries the same segment.
+
+There are six chromosomes. Two are intact apart from small duplications and inversions, and four are derivatives joining two
+chromosomes each.
+
+### Does it explain the data?
+
+```{r maps, fig.width = 8, fig.height = 7, fig.cap = 'Hi-C contacts of HG008. Above the diagonal: observed. Below: predicted from the inferred karyotype.'}
+predicted = rebin_matrix(predict_hic(best), hic$gr)   # onto the bins of the data
+pixels = rbind(hic$dat[, .(x = j, y = i, value)],
+	predicted$dat[i != j, .(x = i, y = j, value)])
+bins = as.data.table(hic$gr)[, .(first = min(.I), middle = mean(.I)), by = seqnames]
+
+ggplot(pixels, aes(x, y, fill = pmax(value, 1))) +
+	geom_raster() +
+	geom_vline(xintercept = bins$first[-1], color = 'grey60', linewidth = 0.25) +
+	geom_hline(yintercept = bins$first[-1], color = 'grey60', linewidth = 0.25) +
+	scale_fill_gradientn(colors = contact_colors, trans = 'log10', labels = scales::comma,
+		name = 'contacts') +
+	scale_x_continuous(breaks = bins$middle, labels = paste0('chr', bins$seqnames),
+		expand = c(0, 0)) +
+	scale_y_reverse(breaks = bins$middle, labels = paste0('chr', bins$seqnames),
+		expand = c(0, 0)) +
+	coord_fixed() +
+	labs(x = NULL, y = NULL) +
+	theme_minimal(base_size = 13) +
+	theme(panel.grid = element_blank())
+```
+
+The strong contacts between different chromosomes are the signature of the derivative
+chromosomes, and the prediction reproduces them. The model has no compartments or domains, so the
+finer texture of the observed map is not expected to appear in the prediction.
+
+### Does it match cytogenetics?
+
+GIAB also karyotyped HG008 by directional genomic hybridization (dGH), which paints each chromosome
+in one of five colors, so that translocations are visible under a microscope. These are the
+chromosomes made of 12, 15, 16 and 17:
+
+```{r dgh, echo = FALSE, out.width = '620px', fig.cap = 'dGH karyogram of HG008, chromosomes 12, 15, 16 and 17. Chromosomes 12 and 16 are painted yellow, 15 light blue and 17 red. From Fig. 2a of McDaniel et al. (2025), CC BY 4.0; cropped, enlarged and renumbered.'}
+knitr::include_graphics(example_file('dgh_karyotype.png'), rel_path = FALSE)
+```
+
+There are six, and each one matches one of our walks:
+
+| | Published karyotype (ISCN) | Inferred walk | |
+|---|---|---|---|
+| 1 | der(12)t(12;15)(q;q) | walk 2, 183 Mb | 12pq> 15q> |
+| 2 | der(12)t(12;16)(q;q) | walk 4, 81 Mb | 12p> 12pq> 16q> |
+| 3 | der(15)t(15;17)(p;q) | walk 5, 146 Mb | 15pq< 17q> |
+| 4 | der(15)t(12;15)(q;q) | walk 3, 52 Mb | 12q< 15pq< |
+| 5 | 16 | walk 6, 91 Mb | 16pq> |
+| 6 | 17 | walk 1, 84 Mb | 17pq> 17q< 17q> |
+
+The search itself used only the genome graph and Hi-C, but the comparison is not fully independent.
+A few junctions of HG008 end in centromeric repeats, or in the short arm of chromosome 15, which is
+missing from hg38. Their orientation is ambiguous in the sequencing data, and some were chosen by
+inspecting Hi-C, coverage and the dGH karyotype.
+
+## Using your own data {#own-data}
+
+You need a genome graph with integer copy numbers on nodes and junctions, and a Hi-C map as an
+`.mcool` that includes a 10 kb resolution. fastKar then estimates `depth` and `alpha` itself:
+
+```{r own, eval = FALSE}
+gg = loosefix(readRDS('my_graph.rds'))   # adds the loose ends needed for junction balance
+region = GRanges(c('12:1-133275309', '15:1-101991189'))   # the chromosomes to fit
+library_fit = estimate.alpha('sample.mcool', gg = gg)   # $depth and $alpha
+
+fit = infer_karyotype(gg, hic = 'sample.mcool', pix.size = 3e5,
+	depth = library_fit$depth, alpha = library_fit$alpha,
+	target_region = region, chains = 16, steps = 5000)
+```
+
+- **Start coarse.** `pix.size = 1e6` is fast. Pass that result as `init =` to a finer run.
+- **Fit one connected cluster at a time** by setting `target_region` to its chromosomes. Large
+  graphs need more steps and more GPU memory.
+- **On a Slurm cluster**, add `backend = 'slurm'`. See `?infer_karyotype`.
+- **High-copy amplicons** usually cannot be resolved to a single karyotype. Treat the best fit as
+  one of many plausible structures.
+
+## Data sources
+
+- HG008 data and cytogenetic karyotype: McDaniel et al., *Scientific Data* 12, 1195 (2025),
+  [doi:10.1038/s41597-025-05438-2](https://doi.org/10.1038/s41597-025-05438-2).
+  The dGH image is from Fig. 2a, under the
+  [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) license.
+- HG008 structural variants: Wagner et al., *bioRxiv* (2026),
+  [doi:10.64898/2026.05.01.722316](https://doi.org/10.64898/2026.05.01.722316).
+- The graph was inferred with JaBbA from those structural variants and our own GRIDSS calls on the
+  short reads. `scripts/make_tutorial_data.R` in the repository builds the example files from the
+  whole-genome graph and Hi-C map.

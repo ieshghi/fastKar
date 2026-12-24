@@ -33,8 +33,10 @@ cancercoord_gw = function(gw){
 #' the right of each row lists every segment (runs of the same label collapsed to 'label(xN)').
 #' Centromeres (hg38 acen midpoints, inst/extdata/centromeres_hg38.tsv) inside a node of the walk,
 #' or in the reference gap between two consecutive nodes of one chromosome and strand, are marked
-#' with a black triangle above the bar; walks with none are labeled 'acentric', walks with more than
-#' one 'dicentric' / 'Ncentric'.
+#' with a black triangle above the bar. A segment with only a piece of the acen interval also counts,
+#' unless the walk already has that chromosome's centromere (breakpoints in centromeres are
+#' inaccurate). Walks with none are labeled 'acentric', walks with more than one 'dicentric' /
+#' 'Ncentric'.
 #' @param gw gWalk
 #' @param min.label smallest segment (bp) labeled inside the bar
 #' @param merge.gap largest forward gap or backward step (bp) between consecutive nodes merged into
@@ -94,14 +96,15 @@ karyogram_gw = function(gw, min.label = 5e6, merge.gap = 1e6, title = NULL, min.
 			(gap > merge.gap & !acrosscen)), by = walk]
 	dt[, cmid := (cstart + cend) / 2]
 	cn = rbind(dt[!is.na(cmid) & start <= cmid & end >= cmid,
-		.(walk,
+		.(walk, seqnames,
 			xc = ifelse(strand == '+', x1 + (cmid - start) / 1e6,
 				x2 - (cmid - start) / 1e6))],
 		# centromere in the reference gap between consecutive nodes (no graph node covers
 		# it)
 		dt[!is.na(cmid) & !is.na(pchr) & seqnames == pchr & strand == pstr &
 			((strand == '+' & cmid > pend & cmid < start) |
-				(strand == '-' & cmid < pstart & cmid > end)), .(walk, xc = x1)])
+				(strand == '-' & cmid < pstart & cmid > end)),
+			.(walk, seqnames, xc = x1)])
 	sg = dt[,
 		.(seqnames = seqnames[1], strand = strand[1], gstart = min(start), gend = max(end),
 			x1 = min(x1), x2 = max(x2)), by = .(walk, seg)]
@@ -111,6 +114,13 @@ karyogram_gw = function(gw, min.label = 5e6, merge.gap = 1e6, title = NULL, min.
 		arm := ifelse(is.na(cstart), '',
 			ifelse(gend < cstart, 'p', ifelse(gstart > cend, 'q', 'pq')))]
 	sg[, label := paste0(seqnames, arm, ifelse(strand == '+', '>', '<'))]
+	# pieces of a centromere without its midpoint: the largest one per walk and chromosome
+	piece = sg[!is.na(cstart) & gstart <= cend & gend >= cstart][!cn, on = c('walk', 'seqnames')]
+	piece[, `:=`(from = pmax(gstart, cstart), to = pmin(gend, cend))]
+	piece = unique(piece[order(from - to)], by = c('walk', 'seqnames'))
+	piece[, offset := ((from + to) / 2 - gstart) / 1e6]
+	cn = rbind(cn, piece[, .(walk, seqnames,
+		xc = ifelse(strand == '+', x1 + offset, x2 - offset))])
 	data.table::setorder(sg, walk, seg)
 	ord = sg[, .(dom = seqnames[which.max(x2 - x1)], len = max(x2)), by = walk]
 	ord[, dom := factor(dom, levels = c(chrs, sort(setdiff(unique(dom), chrs))))]
