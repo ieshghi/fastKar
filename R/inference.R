@@ -854,6 +854,11 @@ kinf_collect = function(job){
 		return(invisible(job))
 	}
 	if (done && (is.na(state) || state == 'COMPLETED')) return(.kinf_read_results(job))
+	if (is.na(state) && !is.na(job$job_id)){
+		message('Slurm does not list job ', job$job_id, ' (just submitted, or long gone) and ',
+			'there are no results yet')
+		return(invisible(job))
+	}
 	stop('job ', job$job_id, ' ended as ', state, ' without results:\n', .kinf_logtail(job))
 }
 

@@ -423,6 +423,9 @@ conserve_outside = function(gg){
 			chr = sub('^chr', '', as.character(read_column('chrom'))),
 			start = as.vector(read_column('start')) + 1,
 			end = as.vector(read_column('end')))
+		missing = setdiff(chrs, bins$chr)
+		if (length(missing))
+			stop('chromosomes missing from ', hic, ': ', paste(missing, collapse = ', '))
 	}
 	# the genome build (hg19 / hg38) is recognised by the length of chr1
 	mask = .read_mask(mask, .build_from_chr1(bins[chr == '1', max(end)]))
@@ -659,6 +662,9 @@ estimate.depthratio = function(hic, gg = NULL, mask = NULL, ploidy = 2, purity =
 # quiet regions of a graph (GRanges without chr prefix): graph nodes of chrs, farther than buf from
 # any ALT junction, loose end or chromosome end
 .quiet_regions = function(gg, buf = 5e6, chrs = c(1:22, 'X')){
+	# graphs without loose end copy numbers: computed from the node and edge CN
+	if (!all(c('loose.cn.left', 'loose.cn.right') %in% names(gg$nodes$dt)))
+		gg = loosefix(gg)
 	node_gr = .bare_gr(gg$nodes$gr)
 	node_dt = gg$nodes$dt
 	node_chr = as.character(GenomicRanges::seqnames(node_gr))
@@ -675,14 +681,10 @@ estimate.depthratio = function(hic, gg = NULL, mask = NULL, ploidy = 2, purity =
 			pos = GenomicRanges::start(ends))
 	}
 	# loose ends
-	if ('loose.cn.left' %in% names(node_dt)){
-		loose = which(node_dt$loose.cn.left > 0)
-		breaks = rbind(breaks, data.table(chr = node_chr[loose], pos = node_start[loose]))
-	}
-	if ('loose.cn.right' %in% names(node_dt)){
-		loose = which(node_dt$loose.cn.right > 0)
-		breaks = rbind(breaks, data.table(chr = node_chr[loose], pos = node_end[loose]))
-	}
+	loose = which(node_dt$loose.cn.left > 0)
+	breaks = rbind(breaks, data.table(chr = node_chr[loose], pos = node_start[loose]))
+	loose = which(node_dt$loose.cn.right > 0)
+	breaks = rbind(breaks, data.table(chr = node_chr[loose], pos = node_end[loose]))
 	bad = data.table(chr = breaks$chr, start = breaks$pos - buf,
 		end = breaks$pos + buf)
 

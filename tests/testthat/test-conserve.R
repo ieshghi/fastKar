@@ -68,3 +68,26 @@ test_that('conserve = TRUE needs an alpha in (0, 1)', {
 	for (al in list(NULL, FALSE, 0, 1, NA_real_))
 		expect_error(forward_simulate(gw, alpha = al), 'conserve = FALSE')
 })
+
+test_that('.quiet_regions stays away from loose ends of a graph without loose.cn columns', {
+	# CN drops from 3 to 2 at 50 Mb without a junction: a loose end
+	nodes = GenomicRanges::GRanges('1', IRanges::IRanges(c(1, 5e7 + 1), c(5e7, 1e8)), cn = c(3, 2))
+	gg = gGnome::gG(nodes = nodes, edges = data.table(n1 = 1, n1.side = 'right', n2 = 2,
+		n2.side = 'left', cn = 2, type = 'REF'))
+	expect_false('loose.cn.right' %in% names(gg$nodes$dt))
+	quiet = .quiet_regions(gg)
+	expect_length(quiet, 2)
+	expect_false(any(IRanges::overlapsAny(quiet,
+		GenomicRanges::GRanges('1', IRanges::IRanges(5e7 - 4e6, 5e7 + 4e6)))))
+})
+
+test_that('.map_bins stops when the .mcool lacks a chromosome', {
+	hic = tempfile(fileext = '.mcool')
+	rhdf5::h5createFile(hic)
+	for (group in c('resolutions', 'resolutions/10000', 'resolutions/10000/bins'))
+		rhdf5::h5createGroup(hic, group)
+	bins = list(chrom = rep('chr1', 3), start = c(0, 1e4, 2e4), end = c(1e4, 2e4, 3e4))
+	for (name in names(bins))
+		rhdf5::h5write(bins[[name]], hic, paste0('resolutions/10000/bins/', name))
+	expect_error(.map_bins(hic, NULL, c('1', '2')), 'chromosomes missing from .*: 2')
+})
